@@ -1,0 +1,652 @@
+use crate::{
+    audio::{self, Playback},
+    engine,
+    project::*,
+    record::Recorder,
+};
+use anyhow::{Result, ensure};
+use eframe::egui::{self, Key};
+use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc,
+    },
+    time::{Duration, Instant},
+};
+
+mod panels;
+mod roll;
+mod timeline;
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Create,
+    Clip,
+    Library,
+    Engine,
+}
+enum Output {
+    Added(Vec<Asset>, f64, bool),
+    Saved(PathBuf, u64),
+    Opened(Box<Project>, Option<PathBuf>),
+    Done(String),
+}
+enum Event {
+    Progress(String),
+    Finished(Result<Output>),
+}
+struct Job {
+    rx: mpsc::Receiver<Event>,
+    stop: Arc<AtomicBool>,
+    started: Instant,
+    generating: bool,
+    locking: bool,
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.stop.store(true, Relaxed)
+    }
+}
+#[derive(Clone, Copy)]
+enum Drag {
+    Move,
+    Left,
+    Right,
+}
+struct Grip {
+    clip: Clip,
+    kind: Drag,
+    x: f32,
+}
+pub struct Studio {
+    p: Project,
+    path: Option<PathBuf>,
+    undo: Vec<Project>,
+    redo: Vec<Project>,
+    dirty: bool,
+    revision: u64,
+    changed: Instant,
+    save_due: bool,
+    skip_history: bool,
+    recovery: Option<std::thread::JoinHandle<Result<()>>>,
+    tab: Tab,
+    selected: Option<(usize, usize)>,
+    track: Option<usize>,
+    cursor: f64,
+    repeat: bool,
+    snap: bool,
+    zoom: f32,
+    view: f64,
+    grip: Option<Grip>,
+    playback: Option<Playback>,
+    preview: Option<(Playback, f64, String)>,
+    rec: Option<Recorder>,
+    meter: f32,
+    job: Option<Job>,
+    status: String,
+    error: bool,
+    root: PathBuf,
+    ready: bool,
+    cpu: bool,
+    mixer: bool,
+    roll: bool,
+    octave: u8,
+    velocity: u8,
+    note_start: Option<(u16, u8)>,
+    closing: bool,
+}
+fn recovery_file() -> PathBuf {
+    engine::home().join("Recovery.muse")
+}
+fn confirm(title: &str, description: &str) -> bool {
+    MessageDialog::new()
+        .set_title(title)
+        .set_description(description)
+        .set_buttons(MessageButtons::YesNo)
+        .show()
+        == MessageDialogResult::Yes
+}
+impl Studio {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        panels::style(&cc.egui_ctx);
+        let root = engine::locate();
+        let mut s = Self {
+            p: Project::default(),
+            path: None,
+            undo: vec![],
+            redo: vec![],
+            dirty: false,
+            revision: 0,
+            changed: Instant::now(),
+            save_due: false,
+            skip_history: false,
+            recovery: None,
+            tab: Tab::Create,
+            selected: None,
+            track: None,
+            cursor: 0.,
+            repeat: false,
+            snap: true,
+            zoom: 24.,
+            view: 0.,
+            grip: None,
+            playback: None,
+            preview: None,
+            rec: None,
+            meter: 0.,
+            job: None,
+            status: "Ready".into(),
+            error: false,
+            ready: engine::installed(&root),
+            root,
+            cpu: false,
+            mixer: true,
+            roll: false,
+            octave: 4,
+            velocity: 96,
+            note_start: None,
+            closing: false,
+        };
+        if let Some(file) = std::env::args_os()
+            .nth(1)
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+        {
+            if file.extension().is_some_and(|e| e == "muse") {
+                s.load(file, false)
+            } else {
+                s.import(vec![file])
+            }
+        }
+        s
+    }
+    fn info(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+        self.error = false
+    }
+    fn fail(&mut self, msg: impl Into<String>) {
+        self.status = msg.into();
+        self.error = true
+    }
+    fn clip(&self) -> Option<&Clip> {
+        let (t, i) = self.selected?;
+        self.p.tracks.get(t)?.clips.get(i)
+    }
+    fn select(&mut self, pair: (usize, usize)) {
+        self.selected = Some(pair);
+        self.track = Some(pair.0)
+    }
+    fn seek(&mut self, x: f64) {
+        self.cursor = x.clamp(0., MAX_SECONDS);
+        if let Some(b) = &self.playback {
+            b.refresh(&self.p, Some(self.cursor), self.repeat)
+        }
+    }
+    fn toggle(&mut self) {
+        if self.preview.take().is_some() || self.playback.take().is_some() {
+            return;
+        }
+        if self.repeat {
+            if self.cursor < self.p.region[0] || self.cursor >= self.p.region[1] {
+                self.cursor = self.p.region[0]
+            }
+        } else if self.cursor >= self.p.length() {
+            self.cursor = 0.
+        }
+        match Playback::play(&self.p, self.cursor, self.repeat) {
+            Ok(b) => self.playback = Some(b),
+            Err(e) => self.fail(format!("{e:#}")),
+        }
+    }
+    fn audition(&mut self, a: Asset) {
+        self.playback = None;
+        self.preview = None;
+        let mut session = Project::default();
+        session.master = self.p.master;
+        let name = a.name.clone();
+        session.add(a, 0.);
+        match Playback::play(&session, 0., false) {
+            Ok(b) => self.preview = Some((b, session.length(), name)),
+            Err(e) => self.fail(format!("{e:#}")),
+        }
+    }
+    fn record(&mut self) {
+        if let Some(rec) = self.rec.take() {
+            let at = rec.at;
+            match rec.finish() {
+                Ok(a) => self.apply(Output::Added(vec![a], at, false)),
+                Err(e) => self.fail(e.to_string()),
+            }
+        } else {
+            match Recorder::start(self.cursor) {
+                Ok(rec) => {
+                    self.rec = Some(rec);
+                    self.info("Recording from the default input")
+                }
+                Err(e) => self.fail(format!("{e:#}")),
+            }
+        }
+    }
+    fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+    fn spawn(
+        &mut self,
+        label: &str,
+        generating: bool,
+        locking: bool,
+        run: impl FnOnce(Arc<AtomicBool>, mpsc::Sender<Event>) -> Result<Output> + Send + 'static,
+    ) {
+        if self.busy() {
+            self.fail("Finish the active task first");
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.job = Some(Job {
+            rx,
+            stop: stop.clone(),
+            started: Instant::now(),
+            generating,
+            locking,
+        });
+        self.info(label);
+        std::thread::spawn(move || {
+            let r = run(stop, tx.clone());
+            let _ = tx.send(Event::Finished(r));
+        });
+    }
+    fn generate(&mut self) {
+        let p = self.p.clone();
+        let root = self.root.clone();
+        let clip = self.clip().cloned();
+        let at = if p.recipe.mode == "text2music" {
+            self.cursor
+        } else {
+            clip.as_ref().map_or(0., |c| c.start)
+        };
+        let cpu = self.cpu;
+        self.spawn("Preparing audio", true, false, move |stop, tx| {
+            let assets = engine::generate(&root, &p, clip.as_ref(), cpu, &stop, |msg| {
+                let _ = tx.send(Event::Progress(msg));
+            })?;
+            Ok(Output::Added(assets, at, true))
+        });
+    }
+    fn import(&mut self, paths: Vec<PathBuf>) {
+        let at = self.cursor;
+        self.spawn("Decoding audio", false, false, move |_, _| {
+            let mut assets = vec![];
+            let mut total = 0;
+            for path in paths {
+                let a = Asset::decode(&path, None)?;
+                total += a.sound.data.len();
+                ensure!(total <= MAX_FRAMES * 2, "Import exceeds one hour");
+                assets.push(a)
+            }
+            Ok(Output::Added(assets, at, false))
+        });
+    }
+    fn pick_audio(&mut self) {
+        if let Some(files) = FileDialog::new()
+            .add_filter(
+                "Audio",
+                &["wav", "mp3", "ogg", "flac", "m4a", "aac", "aiff"],
+            )
+            .pick_files()
+        {
+            self.import(files)
+        }
+    }
+    fn save(&mut self, as_new: bool) {
+        let path = if as_new { None } else { self.path.clone() }.or_else(|| {
+            FileDialog::new()
+                .add_filter("Musithera", &["muse"])
+                .set_file_name("Session.muse")
+                .save_file()
+        });
+        if let Some(file) = path {
+            let path = file.with_extension("muse");
+            let p = self.p.clone();
+            let rev = self.revision;
+            self.spawn("Saving project", false, false, move |_, _| {
+                p.save(&path)?;
+                Ok(Output::Saved(path, rev))
+            });
+        }
+    }
+    fn load(&mut self, file: PathBuf, recover: bool) {
+        self.spawn("Opening project", false, true, move |_, _| {
+            Ok(Output::Opened(
+                Box::new(Project::load(&file)?),
+                (!recover).then_some(file),
+            ))
+        })
+    }
+    fn switch_ok(&self) -> bool {
+        !self.busy()
+            && self.rec.is_none()
+            && (!self.dirty || confirm("Unsaved edits", "Discard the current changes?"))
+    }
+    fn export(&mut self, region: bool, stems: bool) {
+        let p = self.p.clone();
+        if stems {
+            if let Some(dir) = FileDialog::new().pick_folder() {
+                self.spawn("Rendering tracks", false, false, move |_, _| {
+                    let end = p.length();
+                    ensure!(end > 0., "Nothing to export");
+                    let mut one = p.clone();
+                    one.master = 0.;
+                    ensure!(
+                        (1..=p.tracks.len())
+                            .all(|i| !dir.join(format!("Track {i:02}.wav")).exists()),
+                        "Choose an empty directory for stems"
+                    );
+                    for (i, t) in p
+                        .tracks
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| !t.clips.is_empty())
+                    {
+                        let out = dir.join(format!("Track {:02}.wav", i + 1));
+                        ensure!(!out.exists(), "Choose an empty directory for stems");
+                        one.tracks = vec![t.clone()];
+                        one.tracks[0].mute = false;
+                        audio::export(&one, &out, Some([0., end]))?;
+                    }
+                    Ok(Output::Done("Track files exported".into()))
+                });
+            }
+        } else if let Some(file) = FileDialog::new()
+            .add_filter("Wave", &["wav"])
+            .set_file_name("Mix.wav")
+            .save_file()
+        {
+            self.spawn("Rendering mix", false, false, move |_, _| {
+                audio::export(&p, &file.with_extension("wav"), region.then_some(p.region))?;
+                Ok(Output::Done("Exported stereo WAV".into()))
+            });
+        }
+    }
+    fn apply(&mut self, result: Output) {
+        match result {
+            Output::Added(assets, at, takes) => {
+                if self
+                    .p
+                    .assets
+                    .iter()
+                    .chain(&assets)
+                    .map(|a| a.sound.data.len())
+                    .sum::<usize>()
+                    > MAX_FRAMES * 2
+                {
+                    self.fail("Session media limit reached. Remove unused media first.");
+                    return;
+                }
+                let first = self.p.tracks.len();
+                let n = assets.len();
+                for (i, a) in assets.into_iter().enumerate() {
+                    let alternative = a.recipe.as_ref().is_some_and(|r| r.mode != "text2music");
+                    let (t, _) = self.p.add(a, at);
+                    self.p.tracks[t].mute = alternative || takes && i > 0;
+                }
+                if n > 0 {
+                    self.select((first, 0));
+                    if self.playback.is_none() {
+                        self.cursor = at;
+                        self.view = at
+                    }
+                    self.info(if self.p.tracks[first].mute {
+                        "Alternative added muted. Preview in Library or unmute to mix."
+                    } else if takes && n > 1 {
+                        "Takes added. Unmute to compare."
+                    } else {
+                        "Audio added to the timeline"
+                    });
+                }
+            }
+            Output::Saved(file, rev) => {
+                self.info(format!("Saved {}", file.display()));
+                self.path = Some(file);
+                if self.revision == rev {
+                    self.dirty = false
+                }
+            }
+            Output::Opened(p, path) => {
+                self.playback = None;
+                self.preview = None;
+                self.cursor = 0.;
+                self.view = 0.;
+                self.selected = None;
+                self.track = None;
+                self.undo.clear();
+                self.redo.clear();
+                self.dirty = path.is_none() && !p.assets.is_empty();
+                self.p = *p;
+                self.path = path;
+                self.skip_history = true;
+                self.save_due = false;
+                self.info("Session ready");
+            }
+            Output::Done(text) => self.info(text),
+        }
+    }
+    fn history(&mut self, redo: bool) {
+        let (from, to) = if redo {
+            (&mut self.redo, &mut self.undo)
+        } else {
+            (&mut self.undo, &mut self.redo)
+        };
+        if let Some(p) = from.pop() {
+            to.push(std::mem::replace(&mut self.p, p));
+            self.skip_history = true;
+            self.selected = None;
+            self.track = None;
+            self.mark_changed()
+        }
+    }
+    fn mark_changed(&mut self) {
+        self.dirty = true;
+        self.revision += 1;
+        self.changed = Instant::now();
+        self.save_due = true;
+    }
+    fn edit(&mut self, key: Key) {
+        let Some((t, i)) = self.selected else { return };
+        let lane = &mut self.p.tracks[t].clips;
+        match key {
+            Key::S => {
+                if let Some(c) = lane[i].split(self.cursor) {
+                    lane.push(c);
+                    self.selected = Some((t, lane.len() - 1))
+                } else {
+                    self.fail("Place the playhead inside the clip")
+                }
+            }
+            Key::D => {
+                let mut c = lane[i].clone();
+                c.start = c.end();
+                if c.end() <= MAX_SECONDS {
+                    lane.push(c);
+                    self.selected = Some((t, lane.len() - 1))
+                }
+            }
+            Key::Delete => {
+                lane.remove(i);
+                self.selected = None
+            }
+            _ => {}
+        }
+    }
+    fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(job) = &self.job {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            match job.rx.try_recv() {
+                Ok(Event::Progress(msg)) => self.info(msg),
+                Ok(Event::Finished(r)) => {
+                    self.job = None;
+                    match r {
+                        Ok(x) => self.apply(x),
+                        Err(e) => self.fail(format!("{e:#}")),
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.job = None;
+                    self.fail("Background task stopped")
+                }
+                _ => {}
+            }
+        }
+        if let Some((b, end, _)) = &self.preview {
+            self.meter = b.peak().max(self.meter * 0.87);
+            if b.position() >= *end - 0.00001 {
+                self.preview = None
+            }
+            ctx.request_repaint_after(Duration::from_millis(25));
+        } else if let Some(b) = &self.playback {
+            self.cursor = b.position();
+            self.meter = b.peak().max(self.meter * 0.87);
+            if !self.repeat && self.cursor >= self.p.length() - 0.00001 {
+                self.playback = None
+            }
+            ctx.request_repaint_after(Duration::from_millis(20));
+        } else {
+            self.meter = 0.
+        }
+        if let Some(rec) = &self.rec {
+            if rec.started.elapsed().as_secs() >= 600 {
+                self.record()
+            }
+            ctx.request_repaint_after(Duration::from_millis(100))
+        }
+        if self.recovery.as_ref().is_some_and(|h| h.is_finished())
+            && !matches!(self.recovery.take().unwrap().join(), Ok(Ok(())))
+        {
+            self.fail("Could not save recovery copy");
+        }
+        if self.save_due && self.changed.elapsed().as_secs() >= 3 && self.recovery.is_none() {
+            self.save_due = false;
+            let p = self.p.clone();
+            self.recovery = Some(std::thread::spawn(move || p.save(&recovery_file())));
+        }
+        if self.save_due || self.recovery.is_some() {
+            ctx.request_repaint_after(Duration::from_secs(1))
+        }
+    }
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let files = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect::<Vec<_>>()
+        });
+        if !files.is_empty() {
+            self.import(files)
+        }
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        let (cmd, shift, keys) = ctx.input(|i| {
+            (
+                i.modifiers.command,
+                i.modifiers.shift,
+                i.keys_down
+                    .iter()
+                    .copied()
+                    .filter(|k| i.key_pressed(*k))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        for k in keys {
+            match (cmd, k) {
+                (true, Key::S) => self.save(shift),
+                (true, Key::I) => self.pick_audio(),
+                (true, Key::Z) => self.history(shift),
+                (true, Key::Y) => self.history(true),
+                (false, Key::Space) => self.toggle(),
+                (false, Key::Home) => {
+                    self.seek(0.);
+                    self.view = 0.
+                }
+                (false, Key::S | Key::Delete) | (true, Key::D) => self.edit(k),
+                _ => {}
+            }
+        }
+    }
+}
+impl eframe::App for Studio {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
+            if self.rec.is_some() || self.busy() {
+                self.fail("Stop recording or finish the active task before closing");
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose)
+            } else if self.dirty && !confirm("Unsaved session", "Close without saving?") {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose)
+            } else {
+                self.closing = true
+            }
+        }
+        self.skip_history = false;
+        let old = self.p.clone();
+        let repeat = self.repeat;
+        self.poll(ctx);
+        if !self.job.as_ref().is_some_and(|j| j.locking) {
+            self.shortcuts(ctx);
+            self.layout(ctx);
+        } else {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.spinner();
+                ui.label("Opening session");
+            });
+        }
+        if old != self.p {
+            let mix_changed = old.tracks != self.p.tracks
+                || old.master != self.p.master
+                || old.recipe.bpm != self.p.recipe.bpm
+                || repeat != self.repeat
+                || (self.repeat && old.region != self.p.region);
+            if !self.skip_history {
+                if self.changed.elapsed().as_millis() > 450
+                    || self.undo.is_empty()
+                    || !self.redo.is_empty()
+                    || ctx.input(|i| {
+                        i.pointer.any_pressed()
+                            || i.pointer.any_click()
+                            || i.key_pressed(Key::Delete)
+                    })
+                    || self
+                        .p
+                        .tracks
+                        .iter()
+                        .zip(&old.tracks)
+                        .any(|(a, b)| a.clips.len() != b.clips.len())
+                    || self.p.tracks.len() != old.tracks.len()
+                    || self.selected.is_some_and(|(t, i)| {
+                        old.tracks.get(t).is_none_or(|tr| i >= tr.clips.len())
+                    })
+                {
+                    if self.undo.len() >= 64 {
+                        self.undo.remove(0);
+                    }
+                    self.undo.push(old);
+                }
+                self.redo.clear();
+                self.mark_changed();
+            }
+            if mix_changed && let Some(b) = &self.playback {
+                b.refresh(&self.p, None, self.repeat)
+            }
+            ctx.request_repaint();
+        } else if repeat != self.repeat
+            && let Some(b) = &self.playback
+        {
+            b.refresh(&self.p, None, self.repeat)
+        }
+        if self.busy() || self.rec.is_some() || self.playback.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+}

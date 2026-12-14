@@ -1,0 +1,21 @@
+[package]
+name = "musithera"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+cpal = "0.15"
+getrandom = "0.3"
+eframe = { version = "0.31.1", default-features = false, features = ["glow", "default_fonts"] }
+hound = "3.5"
+rfd = "0.15"
+rodio = { version = "0.20.1", default-features = false, features = ["symphonia-all"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+
+[profile.release]
+opt-level = 2
+strip = true
