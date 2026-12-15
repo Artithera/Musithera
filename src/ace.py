@@ -3,6 +3,7 @@ import time
 STARTED = time.perf_counter()
 
 import gc
+import hashlib
 import json
 import math
 import os
@@ -77,6 +78,7 @@ planner = None
 audio_handler = None
 audio_device = None
 audio_precision = None
+audio_profile = None
 
 
 def release_planner():
@@ -89,10 +91,11 @@ def release_planner():
 
 
 def release_audio():
-    global audio_handler, audio_device, audio_precision
+    global audio_handler, audio_device, audio_precision, audio_profile
     audio_handler = None
     audio_device = None
     audio_precision = None
+    audio_profile = None
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -354,6 +357,176 @@ def validate_conditioning(request):
         request["vocal_language"] = "unknown"
 
 
+def check_finite(value, stage):
+    if torch.is_tensor(value) and value.is_floating_point() and not torch.isfinite(value).all().item():
+        raise RuntimeError(f"Non-finite tensor at {stage} (shape={tuple(value.shape)}, dtype={value.dtype}, device={value.device})")
+    return value
+
+
+class SafeLyricProjection(torch.nn.Linear):
+    """FP32 projection with FP16 resident weights; leave the residual in FP32."""
+    def forward(self, x):
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            check_finite(x, "lyric tail projection input")
+            bias = self.bias.float() if self.bias is not None else None
+            return check_finite(torch.nn.functional.linear(x.float(), self.weight.float(), bias),
+                                "FP32 lyric tail projection")
+
+
+def normalize_lyric_output(module, _args, output):
+    # The upstream encoder adds the last MLP residual, then RMS-normalizes.
+    # Cast only after normalization, never truncate or clamp the large residual.
+    check_finite(output, "lyric final normalization")
+    return check_finite(output.to(module.weight.dtype), "normalized lyric output cast")
+
+
+def install_lyric_profile(model, profile):
+    """Patch only the recognized ACE Step lyric encoder; never modify checkpoint files."""
+    encoder = getattr(getattr(model, "encoder", None), "lyric_encoder", None)
+    if not isinstance(encoder, torch.nn.Module) or type(encoder).__name__ != "AceStepLyricEncoder":
+        return False
+    existing = getattr(encoder, "_musithera_profile", None)
+    if existing is not None:
+        return existing == profile
+    layers = getattr(encoder, "layers", None)
+    used = getattr(getattr(encoder, "config", None), "num_hidden_layers", None)
+    norm = getattr(encoder, "norm", None)
+    if not isinstance(layers, torch.nn.ModuleList) or not isinstance(used, int) or used <= 0 or not len(layers):
+        return False
+    projection = getattr(getattr(layers[min(used, len(layers)) - 1], "mlp", None), "down_proj", None)
+    if not isinstance(norm, torch.nn.Module) or not torch.is_tensor(getattr(norm, "weight", None)):
+        return False
+    if profile == "lyric-tail":
+        # Upstream PR #1352 describes the final down-projection overflow.
+        # Do not replace custom/quantized/newer upstream linear subclasses.
+        if type(projection) is not torch.nn.Linear:
+            return False
+        projection.__class__ = SafeLyricProjection
+        norm.register_forward_hook(normalize_lyric_output)
+    elif profile == "lyric-full":
+        # Wider recovery based on upstream PR #1377. Only this encoder is
+        # upcast temporarily, and offload cannot undo the precision guard.
+        original = encoder.forward
+        def forward_fp32(*args, **kwargs):
+            dtype = encoder.norm.weight.dtype
+            device = encoder.norm.weight.device.type
+            def cast(value):
+                return value.float() if torch.is_tensor(value) and value.is_floating_point() else value
+            try:
+                encoder.to(dtype=torch.float32)
+                with torch.autocast(device_type=device, enabled=False):
+                    output = original(*(cast(x) for x in args), **{k: cast(v) for k, v in kwargs.items()})
+                    hidden = check_finite(output.last_hidden_state, "FP32 lyric encoder")
+                    output.last_hidden_state = check_finite(hidden.to(dtype), "FP32 lyric encoder output cast")
+                return output
+            finally:
+                encoder.to(dtype=dtype)
+        encoder.forward = forward_fp32
+    else:
+        return False
+    encoder._musithera_profile = profile
+    return True
+
+
+def install_finite_boundaries(handler):
+    # Only inspect real-valued activations, never masks (which may contain
+    # intentional -inf) or the attention/KV cache. Abort at first observed failure.
+    def hook(stage):
+        def validate(_module, _args, output):
+            value = getattr(output, "last_hidden_state", output)
+            if isinstance(value, (tuple, list)) and value:
+                value = value[0]
+            check_finite(value, stage)
+        return validate
+    model = handler.model
+    encoder = getattr(model, "encoder", None)
+    for stage, module in (
+        ("text encoder", getattr(handler, "text_encoder", None)),
+        ("lyric encoder", getattr(encoder, "lyric_encoder", None)),
+        ("packed conditioning encoder", encoder),
+        ("diffusion decoder step", getattr(model, "decoder", None)),
+    ):
+        if isinstance(module, torch.nn.Module):
+            module.register_forward_hook(hook(stage))
+
+
+def recovery_profiles(device, precision, capability, total_vram):
+    if device != "cuda":
+        return [(device, precision, "native")]
+    legacy = capability is not None and capability[0] < 8 and precision == "float16"
+    if legacy:
+        # The first attempt is already guarded. The wider encoder-only
+        # recovery is memory-compatible in principle, not guaranteed to fit.
+        second = ("cuda", "float32", "native") if total_vram >= 12 * GIB else ("cuda", "float16", "lyric-full")
+        return [("cuda", "float16", "lyric-tail"), second, ("cpu", "float32", "native")]
+    if precision == "float32":
+        return [(device, precision, "native"), ("cpu", "float32", "native")]
+    second = [("cuda", "float32", "native")] if total_vram >= 12 * GIB else []
+    return [(device, precision, "native"), *second, ("cpu", "float32", "native")]
+
+
+def profile_key(request, capability, total_vram):
+    # Scope learned GPU choices to the runtime, checkpoints and similar work.
+    # Store only a hash, not user captions or lyrics. Cache misses are harmless.
+    try:
+        root = Path(os.environ.get("ACESTEP_CHECKPOINTS_DIR") or Path.cwd() / "checkpoints")
+        files = []
+        for component in ("acestep-v15-turbo", "Qwen3-Embedding-0.6B", "vae"):
+            for file in sorted((root / component).iterdir()):
+                if file.is_file() and file.suffix in (".json", ".safetensors", ".pt", ".py", ".bin"):
+                    st = file.stat()
+                    files.append((component, file.name, st.st_size, st.st_mtime_ns))
+        gpu = torch.cuda.get_device_properties(torch.cuda.current_device())
+        identity = [4, str(root.resolve()), files, sys.version, str(torch.__version__), str(torch.version.cuda),
+                    os.environ.get("ACESTEP_VAE_CHECKPOINT"),
+                    gpu.name, capability, total_vram, request["task_type"],
+                    math.ceil(request["duration"] / 30), math.ceil(len(request["lyrics"]) / 128),
+                    request.get("instrumental"), request.get("inference_steps"), request.get("shift"),
+                    bool(request.get("src_audio")), bool(request.get("reference_audio"))]
+        return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    except (OSError, AttributeError, TypeError, ValueError, KeyError):
+        return None
+
+
+def read_profiles():
+    path = os.environ.get("MUSITHERA_PROFILE_CACHE")
+    if path:
+        try:
+            file = Path(path)
+            if file.stat().st_size <= 65536:
+                value = json.loads(file.read_text(encoding="utf-8"))
+                if isinstance(value, dict):
+                    return value
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+def write_profile(key, profile):
+    path = os.environ.get("MUSITHERA_PROFILE_CACHE")
+    if not path or not key:
+        return
+    data = read_profiles()
+    data.pop(key, None)
+    if profile and profile[0] == "cuda":
+        data[key] = list(profile)
+    file = Path(path)
+    temp = file.with_suffix(".tmp")
+    try:
+        temp.write_text(json.dumps(dict(list(data.items())[-64:])), encoding="utf-8")
+        os.replace(temp, file)
+    except OSError as exc:
+        print(f"Could not save GPU profile: {exc}", file=sys.stderr)
+
+
+def ordered_profiles(profiles, cached):
+    # Prefer a successful GPU configuration; never make CPU the learned default.
+    for i, profile in enumerate(profiles):
+        if profile[0] == "cuda" and list(profile) == cached:
+            return profiles[i:]
+    return profiles
+
+
 class PrecisionHandler(AceStepHandler):
     """Use the pinned ACE Step loader hooks to set precision before loading weights.
 
@@ -390,14 +563,6 @@ def select_precision(mode, cuda_available, capability=None):
     return "cuda", mode
 
 
-def recovery_precision(device, actual, total_vram):
-    if device != "cuda" or actual not in ("float16", "bfloat16"):
-        return None
-    # Full-precision DiT weights and activations can exceed an 8 GB card,
-    # even with the other components offloaded. Prefer CPU on smaller GPUs.
-    return ("cuda", "float32") if total_vram >= 12 * GIB else ("cpu", "float32")
-
-
 def numerical_failure(message):
     text = str(message).lower()
     return ("nan or inf latent" in text or "non-finite" in text
@@ -405,15 +570,15 @@ def numerical_failure(message):
             or "non-finite audio" in text or "non-finite latent" in text)
 
 
-def load_audio_model(device, precision, progress):
-    global audio_handler, audio_device, audio_precision
-    if audio_handler is not None and (audio_device, audio_precision) != (device, precision):
+def load_audio_model(device, precision, progress, profile="native"):
+    global audio_handler, audio_device, audio_precision, audio_profile
+    if audio_handler is not None and (audio_device, audio_precision, audio_profile) != (device, precision, profile):
         progress.set("Releasing previous inference configuration")
         release_audio()
     if audio_handler is not None:
         progress.set("Reusing warm ACE Step audio model")
         return
-    if planner is not None and (device == "cpu" or memory()[1] < 6 * GIB):
+    if planner is not None and (device == "cpu" or profile != "native" or memory()[1] < 6 * GIB):
         progress.set("Releasing planner before loading audio model")
         release_planner()
     progress.set(f"Loading ACE Step audio model: {device.upper()} {precision.upper()}")
@@ -445,8 +610,21 @@ def load_audio_model(device, precision, progress):
         weight = next((p for p in candidate.model.parameters() if p.is_floating_point()), None)
         if weight is None or str(weight.dtype).removeprefix("torch.") != actual:
             raise RuntimeError("ACE Step main model weight precision does not match the requested runtime precision")
+        applied = profile
+        if profile != "native":
+            if actual == "float16" and install_lyric_profile(candidate.model, profile):
+                progress.set("FP32 lyric projection active" if profile == "lyric-tail" else "Full lyric encoder FP32 active")
+            elif profile == "lyric-tail":
+                # Newer upstream versions may already contain their own guard.
+                # Do not overwrite their custom projections or reject native inference.
+                applied = "native"
+                progress.set("Local lyric projection guard unavailable; using installed model implementation")
+            else:
+                raise RuntimeError("Requested lyric precision guard unavailable for this checkpoint layout")
+            install_finite_boundaries(candidate)
+        candidate.musithera_applied_profile = applied
         audio_handler = candidate
-        audio_device, audio_precision = device, precision
+        audio_device, audio_precision, audio_profile = device, precision, profile
         progress.set(f"Initialized {device.upper()} inference with {actual.upper()} weights")
     finally:
         if previous is None:
@@ -468,9 +646,26 @@ def render_take(job, request, mode, seed, index, takes, progress):
         chunk_mask_mode="explicit" if mode == "repaint" else "auto",
     )
     config = GenerationConfig(batch_size=1, use_random_seed=False, seeds=[seed])
+    if audio_device == "cuda":
+        try:
+            torch.cuda.reset_peak_memory_stats()
+        except (RuntimeError, AttributeError):
+            pass
     result = generate_music(audio_handler, None, params, config, progress=progress.model_stage)
     if not result.success or not result.audios:
         raise RuntimeError(result.error or result.status_message or "No audio returned")
+    costs = (getattr(result, "extra_outputs", None) or {}).get("time_costs", {})
+    if isinstance(costs, dict):
+        with (job / "timings.txt").open("a", encoding="utf-8") as stream:
+            for name in ("dit_encoder_time_cost", "dit_diffusion_time_cost", "dit_vae_decode_time_cost", "dit_offload_time_cost"):
+                value = costs.get(name)
+                if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0:
+                    stream.write(f"ACE Step {name} (take {index + 1})\t{value:.6f}\n")
+    if audio_device == "cuda":
+        try:
+            print(f"CUDA peak allocated {torch.cuda.max_memory_allocated() / GIB:.2f} GiB; reserved {torch.cuda.max_memory_reserved() / GIB:.2f} GiB", flush=True)
+        except (RuntimeError, AttributeError):
+            pass
     audio = result.audios[0]
     tensor = audio["tensor"].detach().cpu().float()
     rate = int(audio["sample_rate"])
@@ -492,6 +687,7 @@ def render_take(job, request, mode, seed, index, takes, progress):
     (job / f"{index}.json").write_text(json.dumps({
         "seed": actual_seed, "device": audio_device,
         "precision": str(audio_handler.dtype).removeprefix("torch."),
+        "stability_profile": audio_handler.musithera_applied_profile,
     }), encoding="utf-8")
 
 
@@ -520,29 +716,53 @@ def run(job, progress):
     (job / "plan.json").write_text(json.dumps({
         **request, "caption_origin": origin, "device": device
     }, ensure_ascii=False), encoding="utf-8")
-    load_audio_model(device, precision, progress)
-    recovered = False
+    profiles = recovery_profiles(device, precision, capability, total_vram)
+    key = profile_key(request, capability, total_vram) if setting == "auto" and device == "cuda" else None
+    if setting == "auto":
+        ordered = ordered_profiles(profiles, read_profiles().get(key))
+        if ordered != profiles:
+            progress.set(f"Reusing previously successful GPU profile: {ordered[0][1]} ({ordered[0][2]})")
+        profiles = ordered
+    else:
+        profiles = profiles[:1]
+    position = 0
     for i in range(takes):
-        failure = None
-        try:
-            render_take(job, request, mode, seed + i, i, takes, progress)
-        except Exception as exc:
-            actual = str(audio_handler.dtype).removeprefix("torch.")
-            fallback = recovery_precision(device, actual, total_vram)
-            if setting != "auto" or recovered or not numerical_failure(exc) or fallback is None:
-                raise
-            # Keep only the string; do not retain a traceback holding GPU tensors.
-            failure = str(exc)
-        if failure is not None:
-            print(f"Numerical failure before recovery: {failure}", file=sys.stderr, flush=True)
-            progress.set(f"{actual.upper()} numerical instability detected; releasing failed model")
+        retried = False
+        while True:
+            device, precision, profile = profiles[position]
+            failure = None
+            try:
+                load_audio_model(device, precision, progress, profile)
+                render_take(job, request, mode, seed + i, i, takes, progress)
+            except Exception as exc:
+                message = str(exc)
+                out_of_memory = "out of memory" in message.lower()
+                unsupported = "lyric precision guard unavailable" in message.lower()
+                retryable = numerical_failure(message) or out_of_memory or unsupported
+                if setting != "auto" or position + 1 >= len(profiles) or not retryable:
+                    if setting == "auto" and key and retryable:
+                        write_profile(key, None)
+                    raise
+                failure = message
+            if failure is None:
+                if device == "cuda" and key and audio_handler.musithera_applied_profile == profile:
+                    write_profile(key, (device, precision, profile))
+                if retried:
+                    progress.set("Recovered generation successfully")
+                break
+            print(f"Generation failure in {device}/{precision}/{profile}: {failure}", file=sys.stderr, flush=True)
+            if key:
+                write_profile(key, None)
+            progress.set(f"{profile} failed; releasing model before retry")
             release_audio()
-            device, precision = fallback
-            recovered = True
-            progress.set(f"Recovery 1 of 1: retrying same take and seed with {device.upper()} FP32")
-            load_audio_model(device, precision, progress)
-            render_take(job, request, mode, seed + i, i, takes, progress)
-            progress.set("Numerical recovery succeeded")
+            position += 1
+            retried = True
+            # A wider FP32 encoder cannot solve CUDA OOM. Skip to CPU.
+            if "out of memory" in failure.lower():
+                while position + 1 < len(profiles) and profiles[position][0] == "cuda":
+                    position += 1
+            next_device, next_precision, next_profile = profiles[position]
+            progress.set(f"Retrying same take and seed: {next_device.upper()} {next_precision.upper()} ({next_profile})")
     if memory()[1] < 2 * GIB:
         progress.set("Releasing models under memory pressure")
         release_planner()

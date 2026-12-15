@@ -25,6 +25,8 @@ pub fn frames(sec: f64) -> usize {
 pub struct RenderedSettings {
     #[serde(default)]
     pub precision: String,
+    #[serde(default)]
+    pub stability_profile: String,
     pub caption_origin: String,
     pub bpm: Option<u32>,
     pub target_duration: f64,

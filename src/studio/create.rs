@@ -1355,6 +1355,11 @@ impl Studio {
             if let Some(rendered) = &r.rendered {
                 ui.label(format!("Target {:.1} s · Rendered {:.1} s", rendered.target_duration, rendered.actual_duration));
                 if !rendered.precision.is_empty() { label(ui, &format!("Inference precision: {}", rendered.precision)); }
+                match rendered.stability_profile.as_str() {
+                    "lyric-tail" => label(ui, "FP32 lyric projection"),
+                    "lyric-full" => label(ui, "FP32 lyric encoder"),
+                    _ => (),
+                }
                 ui.label(format!("{} · {}", rendered.device.to_uppercase(), match rendered.caption_origin.as_str() {
                     "planned" => "AI caption",
                     "formatted" => "AI formatted caption",

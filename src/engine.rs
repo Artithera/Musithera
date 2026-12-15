@@ -75,6 +75,7 @@ impl Worker {
             .env("HF_HUB_DISABLE_TELEMETRY", "1")
             .env("PYTHONDONTWRITEBYTECODE", "1")
             .env("PYTHONUTF8", "1")
+            .env("MUSITHERA_PROFILE_CACHE", home().join("gpu-profiles.json"))
             .stdout(log.try_clone()?).stderr(log).stdin(Stdio::piped())
             .spawn().context("Cannot start ACE Step")?;
         Ok(Self { child, root: root.to_path_buf(), files, reported_startup: false })
@@ -390,6 +391,7 @@ pub fn generate(
             actual_duration: a.sound.data.len() as f64 / RATE as f64,
             device: take["device"].as_str().context("Missing take device")?.to_owned(),
             precision: take["precision"].as_str().context("Missing take precision")?.to_owned(),
+            stability_profile: take["stability_profile"].as_str().unwrap_or_default().to_owned(),
         });
         let source_name = clip.and_then(|c| p.assets.get(c.asset)).map(|a| a.name.as_str());
         let title = song_title(&r, &caption_origin, source_name);

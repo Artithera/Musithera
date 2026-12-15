@@ -524,7 +524,7 @@ impl Studio {
                 self.fail(error.to_string());
             }
         }
-        ui.add(Label::new("Automatic retries numerical failures once with full precision. FP32 CUDA requires substantially more VRAM. CPU is full precision and can be very slow.").wrap());
+        ui.add(Label::new("Automatic protects legacy CUDA lyric encoding and tries a wider GPU precision guard before CPU recovery. CUDA FP32 requires more VRAM; CPU FP32 can be very slow.").wrap());
         ui.label("The local runtime can reuse warm models between requests. Models are released under memory pressure or after inactivity. Only select a trusted installation.");
         ui.separator();
         section(ui, "Keyboard");

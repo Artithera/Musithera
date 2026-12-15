@@ -9,8 +9,8 @@ import unittest
 from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1] / "src" / "ace.py"
-NAMES = {"Progress", "PrecisionHandler", "select_precision", "recovery_precision",
-         "numerical_failure", "run"}
+NAMES = {"Progress", "PrecisionHandler", "select_precision", "recovery_profiles",
+         "ordered_profiles", "numerical_failure", "run"}
 GIB = 1024 ** 3
 
 
@@ -39,6 +39,7 @@ class RecoveryTests(unittest.TestCase):
             get_device_properties=lambda _: types.SimpleNamespace(total_memory=self.vram))
         self.loads, self.renders, self.releases = [], [], []
         self.errors = []
+        self.cached = {}
         self.ns = dict(AceStepHandler=FakeHandler, GIB=GIB, json=json, sys=sys,
                        time=time, threading=threading,
                        torch=types.SimpleNamespace(cuda=self.cuda, float16="float16", float32="float32"),
@@ -47,12 +48,19 @@ class RecoveryTests(unittest.TestCase):
                        memory=lambda: (32 * GIB, 16 * GIB),
                        release_planner=lambda: None,
                        release_audio=lambda: self.releases.append(True),
-                       load_audio_model=self.load, render_take=self.render)
+                       load_audio_model=self.load, render_take=self.render,
+                       profile_key=lambda *_: "test-key", read_profiles=lambda: self.cached,
+                       write_profile=self.save_profile)
         exec(compile(subset, str(SOURCE), "exec"), self.ns)
 
-    def load(self, device, precision, progress):
-        self.loads.append((device, precision))
-        self.ns["audio_handler"] = types.SimpleNamespace(dtype=precision)
+    def save_profile(self, key, profile):
+        self.cached.pop(key, None)
+        if profile:
+            self.cached[key] = list(profile)
+
+    def load(self, device, precision, progress, profile):
+        self.loads.append((device, precision, profile))
+        self.ns["audio_handler"] = types.SimpleNamespace(dtype=precision, musithera_applied_profile=profile)
 
     def render(self, job, request, mode, seed, index, takes, progress):
         self.renders.append((mode, seed, index, takes, dict(request)))
@@ -91,35 +99,55 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(handler._get_vae_dtype("cuda"), "float16")
         self.assertEqual(self.ns["PrecisionHandler"]("auto")._get_vae_dtype(), "native")
 
-    def test_cpu_recovery_preserves_failed_take_and_conditioning(self):
+    def test_gpu_recovery_preserves_failed_take_and_conditioning(self):
         self.errors = [None, "Generation produced NaN or Inf latents"]
         events = self.run_job()
-        self.assertEqual(self.loads, [("cuda", "float16"), ("cpu", "float32")])
+        self.assertEqual(self.loads, [("cuda", "float16", "lyric-tail"), ("cuda", "float16", "lyric-tail"),
+                                      ("cuda", "float16", "lyric-full")])
         self.assertEqual(len(self.releases), 1)
         self.assertEqual([x[1] for x in self.renders], [42, 43, 43])
         self.assertEqual(self.renders[1], self.renders[2])
         self.assertEqual(self.renders[2][-1]["duration"], 240)
-        self.assertIn("Recovery 1 of 1: retrying same take and seed with CPU FP32", events)
-        self.assertIn("Numerical recovery succeeded", events)
+        self.assertIn("Retrying same take and seed: CUDA FLOAT16 (lyric-full)", events)
+        self.assertIn("Recovered generation successfully", events)
+        self.assertEqual(self.cached["test-key"], ["cuda", "float16", "lyric-full"])
+        self.loads.clear()
+        self.renders.clear()
+        self.run_job(takes=1)
+        self.assertEqual(self.loads, [("cuda", "float16", "lyric-full")])
+
+    def test_cpu_only_after_two_failed_gpu_profiles(self):
+        self.errors = ["NaN or Inf latents", "Non-finite tensor at lyric encoder"]
+        self.run_job(takes=1)
+        self.assertEqual(self.loads, [("cuda", "float16", "lyric-tail"), ("cuda", "float16", "lyric-full"),
+                                      ("cpu", "float32", "native")])
+        self.assertEqual(len(self.releases), 2)
+        self.assertFalse(self.cached)
+        self.assertEqual(self.renders[0], self.renders[2])
 
     def test_large_gpu_uses_cuda_fp32(self):
         self.vram = 16 * GIB
         self.errors = ["NaN or Inf latents"]
         self.run_job(takes=1)
-        self.assertEqual(self.loads, [("cuda", "float16"), ("cuda", "float32")])
+        self.assertEqual(self.loads, [("cuda", "float16", "lyric-tail"), ("cuda", "float32", "native")])
 
     def test_recovery_is_bounded(self):
-        self.errors = ["NaN or Inf latents", "NaN or Inf latents"]
+        self.errors = ["NaN or Inf latents"] * 3
         with self.assertRaisesRegex(RuntimeError, "NaN"):
             self.run_job(takes=1)
-        self.assertEqual(len(self.renders), 2)
-        self.assertEqual(len(self.loads), 2)
+        self.assertEqual(len(self.renders), 3)
+        self.assertEqual(len(self.loads), 3)
+
+    def test_cuda_oom_skips_wider_guard(self):
+        self.errors = ["CUDA out of memory"]
+        self.run_job(takes=1)
+        self.assertEqual(self.loads, [("cuda", "float16", "lyric-tail"), ("cpu", "float32", "native")])
 
     def test_explicit_precision_does_not_switch(self):
         self.errors = ["NaN or Inf latents"]
         with self.assertRaisesRegex(RuntimeError, "NaN"):
             self.run_job(mode="float16")
-        self.assertEqual(self.loads, [("cuda", "float16")])
+        self.assertEqual(self.loads, [("cuda", "float16", "lyric-tail")])
 
     def test_non_numeric_failure_does_not_retry(self):
         self.errors = ["Checkpoint file missing"]
@@ -127,6 +155,11 @@ class RecoveryTests(unittest.TestCase):
             self.run_job()
         self.assertEqual(len(self.loads), 1)
         self.assertFalse(self.releases)
+
+    def test_invalid_cache_cannot_select_cpu(self):
+        self.cached["test-key"] = ["cpu", "float32", "native"]
+        self.run_job(takes=1)
+        self.assertEqual(self.loads, [("cuda", "float16", "lyric-tail")])
 
     def test_stage_stream_preserves_rapid_events_without_fake_percentages(self):
         with tempfile.TemporaryDirectory() as temp:
