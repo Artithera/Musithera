@@ -20,7 +20,7 @@ def plan_song(job, request, user_query):
     model = "acestep-5Hz-lm-0.6B"
     if not (checkpoints / model / "config.json").is_file():
         raise RuntimeError("Automatic creation requires the local ACE Step 0.6B LM checkpoint. Install it or use manual mode in Advanced settings.")
-    (job / "progress").write_text("Planning song with local language model", encoding="utf-8")
+    (job / "progress").write_text("Loading local song planning model on CPU", encoding="utf-8")
     lm = LLMHandler()
     try:
         status, ready = lm.initialize(
@@ -32,6 +32,7 @@ def plan_song(job, request, user_query):
         query = request["caption"]
         lower = (user_query or query).lower()
         instrumental = any(word in lower for word in ("instrumental", "no vocals", "without vocals", "no singing"))
+        (job / "progress").write_text("Planning musical description, lyrics, tempo and duration", encoding="utf-8")
         result = create_sample(lm, query, instrumental=instrumental)
         if not result.success or not result.caption.strip():
             raise RuntimeError(result.error or result.status_message or "Song planning returned no caption")
@@ -50,6 +51,7 @@ def plan_song(job, request, user_query):
             request["duration"] = max(10, min(240, round(result.duration)))
         (job / "plan.json").write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
     finally:
+        (job / "progress").write_text("Releasing song planning model", encoding="utf-8")
         lm.unload()
 
 
@@ -63,7 +65,7 @@ def run(job):
     user_query = request.pop("user_query", "")
     if auto_plan and mode == "text2music":
         plan_song(job, request, user_query)
-    (job / "progress").write_text("Loading audio generation model", encoding="utf-8")
+    (job / "progress").write_text("Loading local ACE Step audio generation model (" + ("CPU" if cpu else "CUDA with CPU offload") + ")", encoding="utf-8")
     if mode != "text2music":
         request["src_audio"] = str(job / "source.wav")
     elif (job / "reference.wav").is_file():
@@ -96,6 +98,7 @@ def run(job):
         if not result.success or not result.audios:
             raise RuntimeError(result.error or result.status_message)
         audio = result.audios[0]
+        (job / "progress").write_text(f"Saving rendered take {i + 1} of {takes}", encoding="utf-8")
         samples = audio["tensor"].detach().cpu().float().numpy().T
         soundfile.write(str(job / f"{i}.wav"), samples, audio["sample_rate"], subtype="PCM_24")
         del result, audio, samples

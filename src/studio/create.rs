@@ -36,8 +36,50 @@ pub(super) struct CreateView {
     songs: bool,
     pub(super) manual: bool,
     scroll_top: bool,
+    feedback: Option<ComposeFeedback>,
+    pub(super) completed: Option<(String, usize)>,
+}
+
+struct ComposeFeedback {
+    request: String,
+    stages: Vec<String>,
+    error: Option<String>,
+}
+
+impl ComposeFeedback {
+    fn new(request: String) -> Self {
+        Self { request, stages: vec!["Preparing your request".into()], error: None }
+    }
+
+    fn progress(&mut self, stage: &str) {
+        if self.error.is_none() && !stage.trim().is_empty()
+            && self.stages.last().is_none_or(|previous| previous != stage)
+        {
+            self.stages.push(stage.to_owned());
+        }
+    }
 }
 impl CreateView {
+    pub(super) fn begin_feedback(&mut self, request: String) {
+        self.feedback = Some(ComposeFeedback::new(request));
+        self.scroll_top = true;
+    }
+    pub(super) fn waiting_for_song(&self) -> bool {
+        self.feedback.as_ref().is_some_and(|feedback| feedback.error.is_none())
+    }
+    pub(super) fn progress_feedback(&mut self, stage: &str) {
+        if let Some(feedback) = &mut self.feedback { feedback.progress(stage); }
+    }
+    pub(super) fn finish_feedback(&mut self, error: Option<String>) {
+        if let Some(error) = error {
+            if let Some(feedback) = &mut self.feedback { feedback.error = Some(error); }
+        } else {
+            self.feedback = None;
+        }
+    }
+    pub(super) fn clear_feedback(&mut self) {
+        self.feedback = None;
+    }
     pub(super) fn select_new_take(&mut self, i: usize) {
         self.details = Some(i);
         if self.playing.is_none() {
@@ -120,6 +162,25 @@ fn centered(ui: &mut Ui, max: f32, content: impl FnOnce(&mut Ui)) {
         });
     });
 }
+// Measure and wrap before positioning; a right-to-left child can otherwise
+// expand its own width and push the beginning of a long message off-screen.
+fn request_bubble(ui: &mut Ui, text: &str) -> Option<Rect> {
+    if text.trim().is_empty() { return None; }
+    let width = ui.available_width().max(1.);
+    let limit = (width * 0.82).max(1.);
+    let padding = 12_f32.min((limit - 1.).max(0.) / 2.);
+    let galley = ui.fonts(|fonts| fonts.layout(
+        text.to_owned(), FontId::proportional(15.), TEXT, (limit - 2. * padding).max(1.),
+    ));
+    let size = vec2((galley.size().x + 2. * padding).min(limit), galley.size().y + 24.);
+    let (row, _) = ui.allocate_exact_size(vec2(width, size.y), Sense::hover());
+    let bubble = Rect::from_min_size(pos2(row.right() - size.x, row.top()), size);
+    let painter = ui.painter().with_clip_rect(bubble.intersect(ui.clip_rect()));
+    painter.rect_filled(bubble, 12., C::from_rgb(23, 61, 73));
+    painter.galley(bubble.min + vec2(padding, 12.), galley, TEXT);
+    Some(bubble)
+}
+
 fn nav_button(ui: &mut Ui, text: &str, active: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 33.), Sense::click());
     if active || response.hovered() {
@@ -212,6 +273,7 @@ impl Studio {
             self.fail("Finish the current task before changing the creation draft");
             return;
         }
+        self.create.clear_feedback();
         let a = &self.p.assets[i];
         let mut r = a.recipe.clone().unwrap_or_default();
         r.parent = Some(a.id.clone());
@@ -328,6 +390,7 @@ impl Studio {
     fn new_creation(&mut self) {
         self.workspace(false);
         self.p.draft = Recipe::default();
+        self.create.clear_feedback();
         self.create.manual = false;
         self.create.settings = false;
         self.create.advanced_open = false;
@@ -461,8 +524,7 @@ impl Studio {
         let chain = self.p.draft.parent.as_ref()
             .and_then(|id| self.p.assets.iter().rposition(|a| &a.id == id && a.recipe.is_some()))
             .map(|i| lineage(&self.p.assets, i)).unwrap_or_default();
-        let generating = self.job.as_ref().is_some_and(|job| job.generating);
-        if chain.is_empty() && !generating {
+        if chain.is_empty() && self.create.feedback.is_none() {
             ScrollArea::vertical().id_salt("compose-home").auto_shrink([false, false]).show(ui, |ui| {
                 ui.add_space((ui.available_height() * 0.16).clamp(34., 105.));
                 ui.vertical_centered(|ui| {
@@ -505,33 +567,69 @@ impl Studio {
                 let request = if r.request.is_empty() { r.prompt.clone() } else { r.request.clone() };
                 let caption = r.prompt.clone();
                 ui.add_space(14.);
-                self.request_bubble(ui, &request);
+                request_bubble(ui, &request);
                 ui.add_space(10.);
                 label(ui, "MUSITHERA");
+                let a = &self.p.assets[i];
+                let recipe = a.recipe.as_ref().unwrap();
+                let count = self.create.completed.as_ref().filter(|(id, _)| id == &a.id)
+                    .map_or(1, |(_, count)| *count);
+                let summary = if count > 1 {
+                    format!("Generated {count} takes. You can find all of them in Songs.")
+                } else {
+                    "Your song is ready.".into()
+                };
+                ui.add(Label::new(RichText::new(summary).color(TEXT)).wrap());
+                ui.add(Label::new(RichText::new(format!("{} · {} BPM · {}{}", 
+                    time(a.duration())[..5].to_owned(), recipe.bpm, mode_name(&recipe.mode),
+                    if recipe.input.is_some() { " · With source audio" } else { "" }
+                )).size(12.).color(DIM)).wrap());
                 ui.push_id(("session-song", i), |ui| self.take_row(ui, i, n + 1));
                 if !caption.is_empty() && caption != request {
-                    ui.label(RichText::new(caption).size(14.).color(TEXT));
+                    ui.add(Label::new(RichText::new(caption).size(14.).color(TEXT)).wrap());
                 }
                 ui.add_space(16.);
             }
-            if generating {
-                self.request_bubble(ui, &self.p.draft.prompt);
+            if let Some(feedback) = &self.create.feedback {
+                ui.add_space(14.);
+                request_bubble(ui, &feedback.request);
                 ui.add_space(12.);
                 label(ui, "MUSITHERA");
+                self.feedback_bubble(ui, feedback);
             }
-            self.creation_status(ui);
+            if self.create.feedback.is_none() || self.job.as_ref().is_some_and(|job| !job.generating) {
+                self.creation_status(ui);
+            }
             ui.add_space(16.);
         }));
     }
-    fn request_bubble(&self, ui: &mut Ui, text: &str) {
-        if text.trim().is_empty() { return; }
-        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-            let width = (ui.available_width() * 0.82).max(1.);
-            Card::new().fill(C::from_rgb(23, 61, 73)).corner_radius(12).inner_margin(12).show(ui, |ui| {
-                ui.set_max_width(width);
-                ui.label(RichText::new(text).size(15.).color(TEXT));
+    fn feedback_bubble(&self, ui: &mut Ui, feedback: &ComposeFeedback) {
+        Card::new().fill(SURFACE).stroke(Stroke::new(1., BORDER))
+            .corner_radius(12).inner_margin(12).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if let Some(error) = &feedback.error {
+                    let cancelled = error == "Generation cancelled";
+                    ui.colored_label(if cancelled { DIM } else { CORAL },
+                        RichText::new(if cancelled { "Generation cancelled" } else { "Could not generate your song" }).strong());
+                    if !cancelled { ui.add(Label::new(error.as_str()).wrap()); }
+                    ui.colored_label(DIM, "Your prompt is still available to edit or retry.");
+                    return;
+                }
+                let cancelling = self.job.as_ref().is_some_and(|job| job.stop.load(Relaxed));
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(RichText::new(if cancelling { "Cancelling generation…" } else { "Creating your song" }).strong().color(TEXT));
+                    if let Some(job) = &self.job {
+                        label(ui, &format!("{} s elapsed", job.started.elapsed().as_secs()));
+                    }
+                });
+                let (latest, previous) = feedback.stages.split_last().expect("Initial progress stage");
+                for stage in previous.iter().rev().take(5).rev() {
+                    ui.add(Label::new(RichText::new(format!("✓  {stage}")).size(12.).color(DIM)).wrap());
+                }
+                ui.add(Label::new(RichText::new(latest).color(ACCENT).strong()).wrap());
+                ui.add(Label::new(RichText::new("Running locally. Model loading and audio rendering may take a while.").size(12.).color(DIM)).wrap());
             });
-        });
     }
     fn starter_cards(&mut self, ui: &mut Ui) {
         ui.label(RichText::new("Try something new").size(20.).strong());
@@ -562,12 +660,20 @@ impl Studio {
         Card::new().fill(SURFACE).stroke(Stroke::new(1_f32, BORDER)).corner_radius(15)
             .inner_margin(13).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let response = ui.add_enabled(!busy, TextEdit::multiline(&mut self.p.draft.prompt)
-                    .id_salt("conversation-prompt").desired_width(f32::INFINITY).desired_rows(2)
-                    .font(FontId::proportional(16.)).char_limit(4000).margin(6).frame(false)
-                    .hint_text(if follow_up { "Ask Producer…" } else { "Let's create…" }));
-                if std::mem::take(&mut self.create.focus) { response.request_focus(); }
-                let submit = response.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+                let submit = if self.create.waiting_for_song() {
+                    ui.colored_label(DIM, "Creating your song…");
+                    false
+                } else {
+                    ScrollArea::vertical().id_salt("prompt-editor-scroll").max_height(150.)
+                        .auto_shrink([false, true]).show(ui, |ui| {
+                        let response = ui.add_enabled(!busy, TextEdit::multiline(&mut self.p.draft.prompt)
+                            .id_salt("conversation-prompt").desired_width(f32::INFINITY).desired_rows(2)
+                            .font(FontId::proportional(16.)).char_limit(4000).margin(6).frame(false)
+                            .hint_text(if follow_up { "Ask Musithera…" } else { "Let's create…" }));
+                        if std::mem::take(&mut self.create.focus) { response.request_focus(); }
+                        response.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter))
+                    }).inner
+                };
                 if self.p.draft.input.is_some() {
                     ui.add_enabled_ui(!busy, |ui| self.source_ui(ui));
                 }
@@ -1170,6 +1276,42 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_tracks_real_stages_without_duplicates() {
+        let mut feedback = ComposeFeedback::new("Make a song".into());
+        feedback.progress("Loading model");
+        feedback.progress("Loading model");
+        feedback.progress("");
+        feedback.progress("Rendering take 1 of 2");
+        assert_eq!(feedback.stages.len(), 3);
+        feedback.error = Some("Generation cancelled".into());
+        feedback.progress("Finalizing");
+        assert_eq!(feedback.stages.len(), 3);
+        assert_eq!(feedback.request, "Make a song");
+    }
+
+    #[test]
+    fn long_request_bubbles_stay_in_the_transcript() {
+        let ctx = egui::Context::default();
+        let prompt = "A very long music prompt with detailed instructions. ".repeat(65);
+        for width in [420., 660.] {
+            let _ = ctx.run(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 900.))),
+                ..Default::default()
+            }, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    centered(ui, width, |ui| {
+                        let available = ui.available_rect_before_wrap();
+                        let bubble = request_bubble(ui, &prompt).unwrap();
+                        assert!(bubble.left() >= available.left() - 0.1);
+                        assert!(bubble.right() <= available.right() + 0.1);
+                        assert!(bubble.height() > 50.);
+                    });
+                });
+            });
+        }
+    }
 
     #[test]
     fn session_lineage_follows_generated_parents_and_ignores_invalid_links() {

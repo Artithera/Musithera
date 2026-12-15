@@ -60,6 +60,7 @@ pub fn generate(
         installed(root),
         "Select the local ACE Step installation under Engine"
     );
+    progress("Validating generation settings".into());
     let job = tempfile::Builder::new().prefix("musithera").tempdir()?;
     let dir = job.path();
     let mut r = p.recipe.clone();
@@ -109,8 +110,10 @@ pub fn generate(
             );
             r.marked = Some(range);
         }
+        progress("Preparing source audio".into());
         audio::write_wav(&dir.join("source.wav"), audio::source(p, c))?;
     } else if let Some(c) = clip {
+        progress("Preparing reference audio".into());
         audio::write_wav(
             &dir.join("reference.wav"),
             audio::source(p, c).take(frames(30.)),
@@ -133,7 +136,8 @@ pub fn generate(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    progress("Loading local weights".into());
+    ensure!(!cancel.load(Relaxed), "Generation cancelled");
+    progress("Starting local ACE Step runtime".into());
     let mut child = cmd
         .current_dir(root)
         .arg("-c")
@@ -173,6 +177,7 @@ pub fn generate(
             break;
         }
         if let Ok(n) = fs::read_to_string(dir.join("progress"))
+            && !n.trim().is_empty()
             && n != take
         {
             progress(if n.parse::<u32>().is_ok() { format!("Rendering take {n} of {}", r.takes) } else { n.clone() });
@@ -180,6 +185,8 @@ pub fn generate(
         }
         thread::sleep(Duration::from_millis(200));
     }
+    ensure!(!cancel.load(Relaxed), "Generation cancelled");
+    progress("Finalizing generated audio".into());
     if r.auto_plan && r.mode == "text2music" {
         let plan: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("plan.json"))?)?;
         r.prompt = plan["caption"].as_str().context("Missing planned caption")?.to_owned();
@@ -195,6 +202,8 @@ pub fn generate(
     r.takes = 1;
     let mut assets = vec![];
     for i in 0..count {
+        ensure!(!cancel.load(Relaxed), "Generation cancelled");
+        progress(format!("Importing take {} of {count} into Musithera", i + 1));
         let mut a = Asset::decode(&dir.join(format!("{i}.wav")), Some(r.clone()))?;
         if r.mode == "repaint" {
             let c = clip.context("Missing repaint source")?;

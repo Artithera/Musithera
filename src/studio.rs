@@ -298,6 +298,10 @@ impl Studio {
         });
     }
     fn generate(&mut self) {
+        if self.busy() {
+            self.fail("Finish the active task first");
+            return;
+        }
         let mut p = self.p.clone();
         let root = self.root.clone();
         let editor = self.editor;
@@ -351,7 +355,10 @@ impl Studio {
             clip.as_ref().map_or(0., |c| c.start)
         };
         let cpu = self.cpu;
-        self.spawn("Preparing audio", true, false, move |stop, tx| {
+        if !editor {
+            self.create.begin_feedback(p.recipe.request.clone());
+        }
+        self.spawn("Preparing your request", true, false, move |stop, tx| {
             let assets = engine::generate(&root, &p, clip.as_ref(), cpu, &stop, |msg| {
                 let _ = tx.send(Event::Progress(msg));
             })?;
@@ -482,9 +489,11 @@ impl Studio {
                 let count = assets.len();
                 self.p.assets.extend(assets);
                 if count == 0 {
+                    if generated { self.fail("Generation returned no audio"); }
                     return;
                 }
                 if generated {
+                    self.create.completed = Some((self.p.assets[first].id.clone(), count));
                     self.create.query.clear();
                     self.create.favorites = false;
                     self.create.reveal = true;
@@ -580,6 +589,7 @@ impl Studio {
             self.track = None;
             self.preview = None;
             self.create.clear_details();
+            self.create.clear_feedback();
             self.mark_changed()
         }
     }
@@ -619,18 +629,29 @@ impl Studio {
     fn poll(&mut self, ctx: &egui::Context) {
         if let Some(job) = &self.job {
             ctx.request_repaint_after(Duration::from_millis(100));
+            let compose_generation = job.generating && self.create.waiting_for_song();
             match job.rx.try_recv() {
-                Ok(Event::Progress(msg)) => self.info(msg),
+                Ok(Event::Progress(msg)) => {
+                    if compose_generation { self.create.progress_feedback(&msg); }
+                    self.info(msg);
+                }
                 Ok(Event::Finished(r)) => {
                     self.job = None;
                     match r {
                         Ok(x) => self.apply(x),
                         Err(e) => self.fail(format!("{e:#}")),
                     }
+                    if compose_generation {
+                        let error = self.error.then(|| self.status.clone());
+                        self.create.finish_feedback(error);
+                    }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.job = None;
-                    self.fail("Background task stopped")
+                    self.fail("Background task stopped");
+                    if compose_generation {
+                        self.create.finish_feedback(Some(self.status.clone()));
+                    }
                 }
                 _ => {}
             }
