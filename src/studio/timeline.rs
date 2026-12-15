@@ -58,8 +58,8 @@ impl Studio {
                             .tracks
                             .push(Track::new(format!("Track {}", self.p.tracks.len() + 1)))
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Fit").clicked() {
+                    ui.separator();
+                    if ui.button("Fit").clicked() {
                             self.zoom = ((ui.max_rect().width() - HEADER)
                                 / self.p.length().max(10.) as f32)
                                 .clamp(0.02, 300.);
@@ -79,7 +79,6 @@ impl Studio {
                                 .range(30..=300)
                                 .suffix(" BPM"),
                         );
-                    });
                 });
             });
         let zoom = self.zoom;
