@@ -73,10 +73,17 @@ impl CreateView {
         }
     }
 }
+fn asset_extension_prompt(asset: &Asset) -> String {
+    asset.recipe.as_ref().and_then(Recipe::style_caption)
+        .map(str::to_owned)
+        .unwrap_or_else(|| "Natural musical continuation preserving the established sound and progression.".into())
+}
+
 fn mode_name(mode: &str) -> &'static str {
     match mode {
         "cover" => "Remix",
         "repaint" => "Repaint",
+        "extend" => "Extend",
         _ => "New track",
     }
 }
@@ -259,7 +266,7 @@ impl Studio {
                 self.navigate(Destination::Song(i));
                 self.apply_music_action(i, action);
                 if matches!(action, Action::Favorite | Action::OpenEditor | Action::Reuse |
-                    Action::Reference | Action::Remix | Action::Refine | Action::Repaint) {
+                    Action::Reference | Action::Remix | Action::Refine | Action::Repaint | Action::Extend) {
                     self.mark_changed();
                 }
             }
@@ -300,6 +307,15 @@ impl Studio {
         }
         self.p.draft.mode = mode.into();
         self.attach(index);
+        if mode == "extend" {
+            self.p.draft.duration = 30;
+            self.p.draft.extend_beginning = false;
+            self.p.draft.title.clear();
+            self.p.draft.lyrics.clear();
+            if self.p.draft.prompt.trim().is_empty() {
+                self.p.draft.prompt = asset_extension_prompt(&self.p.assets[index]);
+            }
+        }
         self.create.focus = true;
     }
     fn attach_clip(&mut self, mut clip: Clip) {
@@ -327,6 +343,10 @@ impl Studio {
             return;
         }
         if self.rec.is_some() { return; }
+        if action == "Extend" && let Err(error) = engine::validate_source_duration("extend", self.p.assets[i].duration()) {
+            self.fail(error.to_string());
+            return;
+        }
         self.workspace(false);
         if let Some(index) = self.p.conversations.iter().rposition(|chat| chat.turns.iter().any(|turn| turn.takes.contains(&i))) {
             if self.p.active_chat != Some(index) { self.p.select_chat(index); }
@@ -350,10 +370,11 @@ impl Studio {
         r.random = action != "Reuse";
         self.p.draft = r;
         match action {
-            "Remix" | "Repaint" | "Reference" => {
+            "Remix" | "Repaint" | "Reference" | "Extend" => {
                 self.p.draft.mode = match action {
                     "Remix" => "cover",
                     "Repaint" => "repaint",
+                    "Extend" => "extend",
                     _ => "text2music",
                 }
                 .into();
@@ -368,6 +389,16 @@ impl Studio {
         self.p.draft_manual = self.create.manual;
         self.create.advanced_open = self.create.manual;
         self.create.songs = false;
+        if action == "Extend" {
+            self.p.draft.duration = 30;
+            self.p.draft.extend_beginning = false;
+            self.p.draft.title.clear();
+            self.p.draft.prompt = asset_extension_prompt(&self.p.assets[i]);
+            self.p.draft.lyrics.clear();
+            self.create.manual = true;
+            self.p.draft_manual = true;
+            self.create.advanced_open = true;
+        }
         if matches!(action, "Remix" | "Reference" | "Repaint") {
             self.p.draft.prompt.clear();
             self.p.draft.title.clear();
@@ -878,6 +909,7 @@ impl Studio {
                         let hint = match self.p.draft.mode.as_str() {
                             "cover" => "Describe how to remix the entire song…",
                             "repaint" => "Describe the change to the passage…",
+                            "extend" => "Describe how the music should continue…",
                             _ if follow_up => "Describe your song or ask for a refinement…",
                             _ => "Describe the music you want to make…",
                         };
@@ -951,7 +983,7 @@ impl Studio {
     fn manual_composer(&mut self, ui: &mut Ui) {
         let r = &mut self.p.draft;
         ui.horizontal_wrapped(|ui| {
-            for mode in ["text2music", "cover", "repaint"] {
+            for mode in ["text2music", "cover", "repaint", "extend"] {
                 if pill(ui, mode_name(mode), r.mode == mode) {
                     r.mode = mode.into();
                 }
@@ -967,6 +999,7 @@ impl Studio {
                 .hint_text(match r.mode.as_str() {
                     "cover" => "Describe how to transform the song…",
                     "repaint" => "Describe the change to the passage…",
+                            "extend" => "Describe how the music should continue…",
                     _ => "Genre, instruments, mood, energy…",
                 })
                 .char_limit(4000)
@@ -1053,11 +1086,11 @@ impl Studio {
                         .corner_radius(8).inner_margin(9).show(ui, |ui| {
                             ui.set_width(250.);
                             if stage == 1 {
-                                for (index, title) in [(2, "Remix"), (3, "Style reference"), (4, "Repaint")] {
+                                for (index, title) in [(2, "Remix"), (3, "Style reference"), (4, "Repaint"), (5, "Extend")] {
                                     if ui.add_sized([250.,34.], Button::new(title)).clicked() { stage = index; }
                                 }
                             } else {
-                                let mode = match stage { 2 => "cover", 4 => "repaint", _ => "text2music" };
+                                let mode = match stage { 2 => "cover", 4 => "repaint", 5 => "extend", _ => "text2music" };
                                 ui.horizontal(|ui| {
                                     if ui.small_button("‹").on_hover_text("Back").clicked() { stage = 1; }
                                     ui.label(RichText::new(if mode == "text2music" { "Style reference" } else { mode_name(mode) }).strong());
@@ -1077,7 +1110,7 @@ impl Studio {
                                         self.p.draft.mode = mode.into();
                                         self.attach_clip(c);
                                         if range[1] - range[0] >= 0.5 { self.p.draft.marked = Some(range); }
-                                    } else { self.fail("Choose a 10–240 second repaint source"); }
+                                    } else { self.fail("Choose a source within the selected task's duration limits"); }
                                     close = true;
                                 }
                                 if !self.p.assets.is_empty() {
@@ -1126,7 +1159,7 @@ impl Studio {
         Card::new().fill(WELL).inner_margin(9).corner_radius(8).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                label(ui, if reference { "STYLE REFERENCE" } else if mode == "cover" { "REMIX · FULL SONG" } else { "REPAINT" });
+                label(ui, if reference { "STYLE REFERENCE" } else if mode == "cover" { "REMIX · FULL SONG" } else if mode == "extend" { "EXTEND SONG" } else { "REPAINT" });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.small_button("×").on_hover_text("Remove audio attachment").clicked() { removed = true; }
                 });
@@ -1169,7 +1202,19 @@ impl Studio {
             } else if mode == "cover" {
                 ui.add(Label::new(RichText::new("Transform the entire song using your prompt. Describe what you want to change or preserve.").size(12.).color(DIM)).wrap());
             }
-            if !reference && (advanced || mode == "repaint") && engine::validate_source_duration(&mode, clip.len).is_ok() {
+            if mode == "extend" && engine::validate_source_duration(&mode, clip.len).is_ok() {
+                let r = &mut self.p.draft;
+                let maximum = ((600. - clip.len).floor() as u32).clamp(10, 240);
+                r.duration = r.duration.clamp(10, maximum);
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut r.extend_beginning, false, "After the end");
+                    ui.selectable_value(&mut r.extend_beginning, true, "Before the beginning");
+                });
+                ui.add(Slider::new(&mut r.duration, 10..=maximum).text("Additional length").suffix(" s"));
+                label(ui, &format!("New total: {:.1} s · original kept separately", clip.len + r.duration as f64));
+                ui.add(Label::new(RichText::new("Uses the existing audio as context; blends a short overlap at the join. Use Manual to provide continuation lyrics. To start at a different position, select a trimmed editor clip as the source.").size(12.).color(DIM)).wrap());
+            }
+            if !reference && mode != "extend" && (advanced || mode == "repaint") && engine::validate_source_duration(&mode, clip.len).is_ok() {
                 let r = &mut self.p.draft;
                 ui.add(Slider::new(&mut r.strength, 0.0..=1.).text(if mode == "cover" { "Similarity" } else { "Preservation" }));
                 if mode == "repaint" {
@@ -1252,6 +1297,8 @@ impl Studio {
         let mut items = Vec::new();
         if generated {
             items.extend(music::song_menu(favorite, editable));
+        } else {
+            items.push((Action::Extend, "Extend audio", editable));
         }
         if editor_library {
             items.extend([
@@ -1286,6 +1333,7 @@ impl Studio {
             Action::Refine => self.reuse(i, "Refine"),
             Action::Remix => self.reuse(i, "Remix"),
             Action::Repaint => self.reuse(i, "Repaint"),
+            Action::Extend => self.reuse(i, "Extend"),
             Action::Reuse => self.reuse(i, "Reuse"),
             Action::Reference => self.reuse(i, "Reference"),
             Action::Export => self.download(i),
@@ -1389,7 +1437,9 @@ impl Studio {
                     ui.colored_label(CORAL, "Source unavailable");
                 }
             }
-            if let Some(range) = r.marked {
+            if r.mode == "extend" {
+                label(ui, &format!("Added {} s at the {}", r.duration, if r.extend_beginning { "beginning" } else { "end" }));
+            } else if let Some(range) = r.marked {
                 ui.label(format!("Repainted {:.2}–{:.2} s", range[0], range[1]));
             }
             if let Some(parent) = &r.parent

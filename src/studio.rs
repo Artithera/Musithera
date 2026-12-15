@@ -971,7 +971,7 @@ mod composer_remix_tests {
 
     #[test]
     fn automatic_composition_preserves_explicit_source_modes() {
-        for mode in ["cover", "repaint", "text2music"] {
+        for mode in ["cover", "repaint", "extend", "text2music"] {
             let draft = Recipe { mode: mode.into(), prompt: "Change the instrumentation".into(), ..Default::default() };
             let automatic = compose_recipe(&draft, false);
             assert_eq!(automatic.mode, mode);
@@ -996,6 +996,8 @@ mod composer_remix_tests {
         assert_eq!(full.len, 12.);
         assert_eq!(full.rate, 1.);
         recipe.mode = "repaint".into();
+        assert!(resolve_compose_input(&p, &recipe)?.unwrap().len < 12.);
+        recipe.mode = "extend".into();
         assert!(resolve_compose_input(&p, &recipe)?.unwrap().len < 12.);
         Ok(())
     }

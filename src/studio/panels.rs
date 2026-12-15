@@ -63,6 +63,8 @@ impl Studio {
                                     "Reconstruct range"
                                 } else if self.p.recipe.mode == "cover" {
                                     "Generate remix"
+                                } else if self.p.recipe.mode == "extend" {
+                                    "Extend audio"
                                 } else {
                                     "Generate audio"
                                 };
@@ -208,6 +210,7 @@ impl Studio {
                 ("text2music", "New"),
                 ("cover", "Remix"),
                 ("repaint", "Repaint"),
+                ("extend", "Extend"),
             ] {
                 ui.selectable_value(&mut self.p.recipe.mode, id.into(), name);
             }
@@ -284,7 +287,17 @@ impl Studio {
             .num_columns(2)
             .spacing([18., 9.])
             .show(ui, |ui| {
-                if r.mode == "text2music" {
+                if r.mode == "extend" {
+                    label(ui, "Additional length");
+                    ui.add(Slider::new(&mut r.duration, 10..=240).suffix(" s"));
+                    ui.end_row();
+                    label(ui, "Direction");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut r.extend_beginning, false, "End");
+                        ui.selectable_value(&mut r.extend_beginning, true, "Beginning");
+                    });
+                    ui.end_row();
+                } else if r.mode == "text2music" {
                     label(ui, "Length");
                     ui.add(Slider::new(&mut r.duration, 10..=240).suffix(" s"));
                     ui.end_row();

@@ -14,6 +14,9 @@ import threading
 import traceback
 from pathlib import Path
 
+# The adapter runs from a temporary script; import the selected installation.
+sys.path.insert(0, os.getcwd())
+
 import soundfile
 import torch
 from acestep.constants import TASK_INSTRUCTIONS
@@ -333,7 +336,7 @@ def valid_bpm(value):
     return bpm if 30 <= bpm <= 300 else None
 
 
-def validate_conditioning(request):
+def validate_conditioning(request, extension=False):
     caption = request["caption"].strip()
     lyrics = request["lyrics"].strip()
     if not caption or len(caption) > 512:
@@ -347,7 +350,7 @@ def validate_conditioning(request):
     request.update(caption=caption, lyrics=lyrics)
     if request["bpm"] is not None and valid_bpm(request["bpm"]) is None:
         raise ValueError("Tempo must be between 30 and 300 BPM")
-    maximum = 600 if request["task_type"] == "cover" else 240
+    maximum = 600 if request["task_type"] == "cover" or (extension and request["task_type"] == "repaint") else 240
     if not 10 <= request["duration"] <= maximum:
         raise ValueError(f"Invalid target duration for {request['task_type']}")
     for key in ("keyscale", "timesignature", "vocal_language"):
@@ -701,8 +704,16 @@ def run(job, progress):
     auto_plan = request.pop("auto_plan", False)
     user_query = request.pop("user_query", "")
     source = request.pop("source_metadata", None)
+    extension = request.pop("extension", False)
+    if extension and auto_plan and source:
+        source = {**source, "lyrics": ""}
     origin = plan_song(request, user_query, source, progress) if auto_plan else "manual"
-    validate_conditioning(request)
+    if extension:
+        if mode != "repaint":
+            raise ValueError("Extension requires the native repaint task")
+        validate_conditioning(request, extension=True)
+    else:
+        validate_conditioning(request)
     if mode != "text2music":
         request["src_audio"] = str(job / "source.wav")
     elif (job / "reference.wav").is_file():

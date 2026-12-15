@@ -51,6 +51,8 @@ pub struct Recipe {
     pub language: String,
     pub key: String,
     pub duration: u32,
+    #[serde(default)]
+    pub extend_beginning: bool,
     pub seed: u32,
     pub random: bool,
     pub takes: u32,
@@ -83,6 +85,7 @@ impl Default for Recipe {
             language: "unknown".into(),
             key: String::new(),
             duration: 30,
+            extend_beginning: false,
             seed: 42,
             random: true,
             takes: 1,
@@ -666,7 +669,7 @@ impl Project {
                     && (1..=20).contains(&r.steps)
                     && (0.0..=1.).contains(&r.strength)
                     && (0.5..=5.).contains(&r.shift)
-                    && matches!(r.mode.as_str(), "text2music" | "cover" | "repaint"),
+                    && matches!(r.mode.as_str(), "text2music" | "cover" | "repaint" | "extend"),
                 "Invalid generation settings"
             );
             if let Some(rendered) = &r.rendered {

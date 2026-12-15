@@ -61,6 +61,8 @@ impl Worker {
         // Keep the last runtime's diagnostics after worker teardown.
         fs::create_dir_all(home())?;
         let log = File::create(home().join("runtime.log"))?;
+        let script = files.path().join("ace.py");
+        fs::write(&script, include_bytes!("ace.py")).context("Cannot prepare local ACE Step adapter")?;
         let mut cmd = Command::new(root.join(".venv/Scripts/python.exe"));
         #[cfg(windows)]
         {
@@ -68,7 +70,7 @@ impl Worker {
             cmd.creation_flags(0x08000000);
         }
         let child = cmd.current_dir(root)
-            .arg("-u").arg("-c").arg(include_str!("ace.py"))
+            .arg("-u").arg(&script)
             .arg("--worker").arg(files.path())
             .env("HF_HUB_OFFLINE", "1")
             .env("TRANSFORMERS_OFFLINE", "1")
@@ -242,7 +244,7 @@ pub fn configure(path: &Path) -> Result<()> {
     Ok(())
 }
 pub(crate) fn validate_source_duration(mode: &str, duration: f64) -> Result<()> {
-    let maximum = if mode == "cover" { 600. } else { 240. };
+    let maximum = if mode == "cover" { 600. } else if mode == "extend" { 590. } else { 240. };
     ensure!((10.0..=maximum).contains(&duration),
         "Choose source audio between 10 and {} seconds. Longer files are not silently truncated.", maximum);
     Ok(())
@@ -272,7 +274,7 @@ pub fn generate(
     let dir = job.path();
     let mut r = p.recipe.clone();
     ensure!(
-        matches!(r.mode.as_str(), "text2music" | "cover" | "repaint"),
+        matches!(r.mode.as_str(), "text2music" | "cover" | "repaint" | "extend"),
         "Unsupported task"
     );
     ensure!(!r.prompt.trim().is_empty(), "Describe the sound first");
@@ -297,6 +299,7 @@ pub fn generate(
     }
     let mut duration = r.duration as f64;
     let mut range = [0., -1.];
+    let mut extension = None;
     r.input = clip.map(|c| {
         Box::new(AudioInput {
             id: p.assets[c.asset].id.clone(),
@@ -319,8 +322,30 @@ pub fn generate(
             );
             r.marked = Some(range);
         }
-        progress(if r.mode == "cover" { format!("Preparing full {:.1} second song for remix", c.len) } else { "Preparing source audio".into() });
-        audio::write_wav(&dir.join("source.wav"), audio::source(p, c))?;
+        if r.mode == "extend" {
+            let source: Vec<_> = audio::source(p, c).collect();
+            let extra = frames(r.duration as f64);
+            let (total, mut span) = extension_span(source.len(), extra, r.extend_beginning)?;
+            // ACE Step 1.5 works in 1920-sample latent frames at 48 kHz.
+            // Round the conditioning buffer up, never shorten the requested audio.
+            let padded = total.div_ceil(1920) * 1920;
+            if !r.extend_beginning { span[1] = padded; }
+            duration = total as f64 / RATE as f64;
+            range = span.map(|n| n as f64 / RATE as f64);
+            r.marked = Some(range);
+            progress(format!("Preparing {} second extension at the {}", r.duration, if r.extend_beginning { "beginning" } else { "end" }));
+            let silence = std::iter::repeat_n([0.; 2], extra);
+            let alignment = std::iter::repeat_n([0.; 2], padded - total);
+            if r.extend_beginning {
+                audio::write_wav(&dir.join("source.wav"), silence.chain(source.iter().copied()).chain(alignment))?;
+            } else {
+                audio::write_wav(&dir.join("source.wav"), source.iter().copied().chain(silence).chain(alignment))?;
+            }
+            extension = Some((source, extra));
+        } else {
+            progress(if r.mode == "cover" { format!("Preparing full {:.1} second song for remix", c.len) } else { "Preparing source audio".into() });
+            audio::write_wav(&dir.join("source.wav"), audio::source(p, c))?;
+        }
     } else if let Some(c) = clip {
         progress("Preparing reference audio".into());
         audio::write_wav(
@@ -330,7 +355,8 @@ pub fn generate(
     }
     let source_recipe = clip.and_then(|c| p.assets.get(c.asset)).and_then(|a| a.recipe.as_ref());
     let payload = serde_json::json!({
-        "task_type":r.mode,"caption":r.prompt,"instrumental":r.instrumental,
+        "task_type":if r.mode == "extend" { "repaint" } else { r.mode.as_str() },
+        "extension":r.mode == "extend","caption":r.prompt,"instrumental":r.instrumental,
         "bpm":if r.auto_bpm { None } else { Some(r.bpm) },
         "lyrics":if r.instrumental {"[Instrumental]"}else{&r.lyrics},
         "vocal_language":r.language,"keyscale":r.key,"duration":duration,"seed":r.seed,
@@ -379,6 +405,9 @@ pub fn generate(
         if r.mode == "repaint" {
             let c = clip.context("Missing repaint source")?;
             a = splice(p, c, &a, range)?;
+        } else if let Some((source, extra)) = &extension {
+            progress("Joining continuation to original audio".into());
+            a = join_extension(source, *extra, r.extend_beginning, &a)?;
         }
         let take: serde_json::Value = serde_json::from_slice(&fs::read(dir.join(format!("{i}.json")))?)
             .context("Missing rendered take metadata")?;
@@ -406,6 +435,10 @@ pub fn generate(
 
 fn song_title(r: &Recipe, origin: &str, source: Option<&str>) -> String {
     if !r.title.trim().is_empty() { return r.title.trim().chars().take(80).collect(); }
+    if r.mode == "extend" {
+        let source: String = source.unwrap_or("Source").chars().take(54).collect();
+        return format!("{source} · Extended");
+    }
     if r.mode != "text2music" && (origin == "unformatted" || r.style_caption().is_none()) {
         let source: String = source.unwrap_or("Source").chars().take(54).collect();
         return format!("{source} · {}", if r.mode == "cover" { "Remix" } else { "Repaint" });
@@ -414,6 +447,46 @@ fn song_title(r: &Recipe, origin: &str, source: Option<&str>) -> String {
     let title = clause.split_whitespace().take(6).collect::<Vec<_>>().join(" ");
     let title: String = title.chars().take(64).collect();
     if title.is_empty() { "Untitled song".into() } else if r.mode == "cover" { format!("{title} · Remix") } else { title }
+}
+
+// Native repaint receives padded audio and a short overlap. Preserve all
+// retained samples outside the join, regardless of model normalization.
+fn extension_span(source: usize, extra: usize, beginning: bool) -> Result<(usize, [usize; 2])> {
+    ensure!(source >= frames(10.) && extra >= frames(10.), "Choose at least 10 seconds of source and extension");
+    let total = source.checked_add(extra).context("Extension length overflow")?;
+    ensure!(total <= frames(600.), "Combined song and extension must not exceed 600 seconds");
+    let overlap = frames(0.15).min(source);
+    Ok((total, if beginning { [0, extra + overlap] } else { [source - overlap, total] }))
+}
+
+fn join_extension(source: &[[f32; 2]], extra: usize, beginning: bool, take: &Asset) -> Result<Asset> {
+    let (total, _) = extension_span(source.len(), extra, beginning)?;
+    let generated = &take.sound.data;
+    ensure!(generated.len() >= total && generated.len() - total <= frames(0.5),
+        "ACE Step did not return the full extended song");
+    let offset = if beginning { 0 } else { source.len() };
+    let new_audio = &generated[offset..offset + extra];
+    ensure!(new_audio.iter().any(|s| s.iter().any(|v| v.abs() > 0.0001)),
+        "ACE Step returned a silent continuation");
+    let mut data = Vec::with_capacity(total);
+    if beginning {
+        data.extend_from_slice(new_audio);
+        data.extend_from_slice(source);
+    } else {
+        data.extend_from_slice(source);
+        data.extend_from_slice(new_audio);
+    }
+    let fade = frames(0.15).min(source.len());
+    let first = if beginning { extra } else { source.len() - fade };
+    for i in 0..fade {
+        let weight = if beginning { 1. - i as f32 / (fade - 1).max(1) as f32 }
+            else { i as f32 / (fade - 1).max(1) as f32 };
+        let at = first + i;
+        for k in 0..2 {
+            data[at][k] += weight * (generated[at][k] - data[at][k]);
+        }
+    }
+    Asset::from_frames(take.name.clone(), data, take.recipe.clone())
 }
 
 // Keep the exact edited source outside the marked passage, even when the engine
@@ -453,6 +526,58 @@ mod tests {
         assert_eq!(progress_events(complete, &mut offset), vec!["Rendering", "Decoding"]);
         assert!(progress_events(complete, &mut offset).is_empty());
     }
+    #[test]
+    fn extension_preserves_source_and_joins_both_directions() -> Result<()> {
+        let len = frames(10.);
+        let extra = frames(10.);
+        let source = vec![[0.25; 2]; len];
+        let take = Asset::from_frames("take".into(), vec![[0.75; 2]; len + extra], None)?;
+        let fade = frames(0.15);
+        for beginning in [false, true] {
+            let (total, span) = extension_span(len, extra, beginning)?;
+            assert_eq!(total, len + extra);
+            assert_eq!(span, if beginning { [0, extra + fade] } else { [len - fade, total] });
+            let a = join_extension(&source, extra, beginning, &take)?;
+            assert_eq!(a.sound.data.len(), total);
+            let data = &a.sound.data;
+            if beginning {
+                assert!(data[..extra].iter().all(|v| *v == [0.75; 2]));
+                assert!(data[extra + fade..].iter().all(|v| *v == [0.25; 2]));
+                assert_eq!(data[extra], [0.75; 2]);
+                assert_eq!(data[extra + fade - 1], [0.25; 2]);
+            } else {
+                assert!(data[..len - fade].iter().all(|v| *v == [0.25; 2]));
+                assert!(data[len..].iter().all(|v| *v == [0.75; 2]));
+                assert_eq!(data[len - fade], [0.25; 2]);
+                assert_eq!(data[len - 1], [0.75; 2]);
+            }
+        }
+        assert!(source.iter().all(|v| *v == [0.25; 2]));
+        Ok(())
+    }
+
+    #[test]
+    fn extension_rejects_incomplete_and_silent_output() -> Result<()> {
+        let len = frames(10.);
+        let source = vec![[0.25; 2]; len];
+        let short = Asset::from_frames("short".into(), vec![[0.75; 2]; len * 2 - 1], None)?;
+        assert!(join_extension(&source, len, false, &short).is_err());
+        let silent = Asset::from_frames("silent".into(), source.iter().copied().chain(std::iter::repeat_n([0.; 2], len)).collect(), None)?;
+        assert!(join_extension(&source, len, false, &silent).is_err());
+        assert!(extension_span(frames(590.), frames(10.), false).is_ok());
+        assert!(extension_span(frames(590.), frames(11.), false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn worker_source_is_written_to_file_not_command_line() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("ace.py");
+        fs::write(&script, include_bytes!("ace.py"))?;
+        assert_eq!(fs::read(&script)?, include_bytes!("ace.py"));
+        Ok(())
+    }
+
     #[test]
     fn remix_duration_accepts_full_songs_without_silently_truncating() {
         assert!(validate_source_duration("cover", 300.).is_ok());

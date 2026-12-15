@@ -135,6 +135,17 @@ class ConditioningTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.plan(self.request(), 'dark techno ' + 'deep bass ' * 60)
 
+    def test_extension_allows_long_repaint_but_not_ordinary_repaint(self):
+        validate = self.ns['validate_conditioning']
+        for seconds in (240, 300, 600):
+            validate(self.request('repaint', seconds), extension=True)
+        with self.assertRaises(ValueError):
+            validate(self.request('repaint', 300))
+        with self.assertRaises(ValueError):
+            validate(self.request('repaint', 601), extension=True)
+        with self.assertRaises(ValueError):
+            validate(self.request('text2music', 300), extension=True)
+
     def test_invalid_limits(self):
         for key, value in [('caption', 'x' * 513), ('lyrics', 'x' * 4097), ('duration', 601), ('bpm', 301)]:
             r = self.request()
