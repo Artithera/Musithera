@@ -417,6 +417,7 @@ impl Studio {
                     self.create.engine = true;
                 }
                 if self.dirty { ui.colored_label(DIM, "Unsaved project"); }
+                ui.add(Label::new(RichText::new(&self.status).size(11.).color(if self.error { CORAL } else { DIM })).truncate()).on_hover_text(&self.status);
             });
         ScrollArea::vertical().id_salt("creation-sessions").auto_shrink([false, false]).show(ui, |ui| {
             if recent.is_empty() { ui.colored_label(DIM, "No sessions yet"); }
@@ -457,6 +458,9 @@ impl Studio {
                 ui.spinner();
                 ui.colored_label(ACCENT, &self.status);
                 label(ui, &format!("{} s", job.started.elapsed().as_secs()));
+                if self.create.songs && job.generating && ui.small_button("Cancel").clicked() {
+                    job.stop.store(true, Relaxed);
+                }
             });
         } else if self.error {
             ui.colored_label(CORAL, &self.status);
