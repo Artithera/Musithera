@@ -46,6 +46,9 @@ impl CreateView {
             self.position = 0.;
         }
     }
+    pub(super) fn preview_finished(&mut self) {
+        self.position = 0.;
+    }
     pub(super) fn clear_details(&mut self) {
         self.details = None;
         self.playing = None;
@@ -497,7 +500,8 @@ impl Studio {
                     );
                     ui.label(short(&name, 25));
                     label(ui, &format!("{:.1} s", c.len));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                });
+                ui.horizontal_wrapped(|ui| {
                         if ui.small_button("Remove").clicked() {
                             self.p.draft.input = None;
                             self.p.draft.marked = None
@@ -514,7 +518,6 @@ impl Studio {
                                 Err(e) => self.fail(e.to_string()),
                             }
                         }
-                    });
                 });
                 if reference {
                     label(
@@ -635,8 +638,8 @@ impl Studio {
                         let width = ui.available_width().max(1.);
                         ui.horizontal(|ui| {
                             if ui.add_sized([ (width - 65.).max(1.), 20. ],
-                                Button::new(RichText::new(&title).strong().color(if active { ACCENT } else { TEXT }))
-                                    .frame(false)).clicked()
+                                Label::new(RichText::new(&title).strong().color(if active { ACCENT } else { TEXT }))
+                                    .truncate().sense(Sense::click())).on_hover_cursor(CursorIcon::PointingHand).clicked()
                             {
                                 self.create.select_new_take(i);
                             }
@@ -789,6 +792,18 @@ impl Studio {
         }
     }
     fn player_ui(&mut self, ui: &mut Ui) {
+        if let Some((b, _, name, id)) = &self.preview
+            && !self.create.playing.and_then(|i| self.p.assets.get(i)).is_some_and(|a| &a.id == id)
+        {
+            let description = format!("Source preview · {} · {}", short(name, 35), time(b.position()));
+            ui.horizontal(|ui| {
+                ui.label(description);
+                if ui.button("Stop").clicked() {
+                    self.preview = None;
+                }
+            });
+            return;
+        }
         let Some(i) = self.create.playing.filter(|&i| self.p.assets.get(i).is_some_and(|a| a.recipe.is_some())) else {
             ui.horizontal(|ui| {
                 ui.colored_label(DIM, "Nothing playing");
