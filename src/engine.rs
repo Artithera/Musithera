@@ -11,6 +11,27 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Precision {
+    #[default]
+    Auto,
+    Fp16,
+    Fp32,
+    Cpu,
+}
+impl Precision {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Fp16, Self::Fp32, Self::Cpu];
+    pub fn key(self) -> &'static str {
+        match self { Self::Auto => "auto", Self::Fp16 => "float16", Self::Fp32 => "float32", Self::Cpu => "cpu" }
+    }
+    pub fn label(self) -> &'static str {
+        match self { Self::Auto => "Automatic (recover on numerical error)", Self::Fp16 => "CUDA FP16", Self::Fp32 => "CUDA FP32", Self::Cpu => "CPU FP32" }
+    }
+    pub fn parse(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.key() == key)
+    }
+}
+
 pub fn record_timing(label: &str, duration: Duration) {
     let dir = home();
     if fs::create_dir_all(&dir).is_ok() {
@@ -37,7 +58,9 @@ impl Drop for Worker {
 impl Worker {
     fn start(root: &Path) -> Result<Self> {
         let files = tempfile::Builder::new().prefix("musithera-runtime").tempdir()?;
-        let log = File::create(files.path().join("runtime.log"))?;
+        // Keep the last runtime's diagnostics after worker teardown.
+        fs::create_dir_all(home())?;
+        let log = File::create(home().join("runtime.log"))?;
         let mut cmd = Command::new(root.join(".venv/Scripts/python.exe"));
         #[cfg(windows)]
         {
@@ -63,7 +86,7 @@ impl Worker {
 
     fn failure(&self) -> String {
         let mut tail = Vec::new();
-        if let Ok(mut f) = File::open(self.files.path().join("runtime.log")) {
+        if let Ok(mut f) = File::open(home().join("runtime.log")) {
             if let Ok(size) = f.metadata().map(|m| m.len()) {
                 if f.seek(SeekFrom::Start(size.saturating_sub(8192))).is_ok() {
                     let _ = f.read_to_end(&mut tail);
@@ -94,17 +117,22 @@ impl Worker {
         let input = self.child.stdin.as_mut().context("Local runtime input unavailable")?;
         writeln!(input, "{message}").context("Cannot submit request to local runtime")?;
         input.flush()?;
+        let mut offset = 0usize;
         let mut previous = String::new();
         loop {
             ensure!(!cancel.load(Relaxed), "Generation cancelled");
             self.report_startup();
-            if let Ok(n) = fs::read_to_string(dir.join("progress"))
-                && !n.trim().is_empty() && n != previous
-            {
-                progress(if n.parse::<u32>().is_ok() { format!("Rendering take {n} of {takes}") } else { n.clone() });
-                previous = n;
+            // Observe completion first, then drain all events written before it.
+            let finished = dir.join("result.json").is_file();
+            if let Ok(bytes) = fs::read(dir.join("progress.jsonl")) {
+                for n in progress_events(&bytes, &mut offset) {
+                    if n != previous {
+                        progress(if n.parse::<u32>().is_ok() { format!("Rendering take {n} of {takes}") } else { n.clone() });
+                        previous = n;
+                    }
+                }
             }
-            if dir.join("result.json").is_file() {
+            if finished {
                 let result: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("result.json"))?)?;
                 if let Ok(timings) = fs::read_to_string(dir.join("timings.txt")) {
                     for line in timings.lines() {
@@ -125,6 +153,20 @@ impl Worker {
             thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+fn progress_events(bytes: &[u8], offset: &mut usize) -> Vec<String> {
+    let mut events = vec![];
+    while let Some(end) = bytes.get(*offset..).and_then(|tail| tail.iter().position(|&b| b == b'\n')) {
+        let line = &bytes[*offset..*offset + end];
+        *offset += end + 1;
+        if let Ok(message) = serde_json::from_slice::<String>(line)
+            && !message.trim().is_empty()
+        {
+            events.push(message);
+        }
+    }
+    events
 }
 
 static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
@@ -153,7 +195,10 @@ fn run_worker(root: &Path, dir: &Path, takes: u32, cancel: &AtomicBool, progress
     }
     let result = slot.as_mut().unwrap().run(dir, takes, cancel, progress);
     // Cancellation or a failed request can leave model state inconsistent.
-    if result.is_err() { *slot = None; }
+    if result.is_err() {
+        *slot = None;
+        let _ = fs::copy(home().join("runtime.log"), home().join("last-failed-runtime.log"));
+    }
     result
 }
 
@@ -212,7 +257,7 @@ pub fn generate(
     root: &Path,
     p: &Project,
     clip: Option<&Clip>,
-    cpu: bool,
+    precision: Precision,
     cancel: &AtomicBool,
     progress: impl Fn(String),
 ) -> Result<Vec<Asset>> {
@@ -290,7 +335,7 @@ pub fn generate(
         "vocal_language":r.language,"keyscale":r.key,"duration":duration,"seed":r.seed,
         "inference_steps":r.steps,"shift":r.shift,"audio_cover_strength":r.strength,
         "repainting_start":range[0],"repainting_end":range[1],"repaint_strength":r.strength,
-        "takes":r.takes,"cpu":cpu,"auto_plan":r.auto_plan,"user_query":r.request,"timesignature":r.timesignature,
+        "takes":r.takes,"precision":precision.key(),"auto_plan":r.auto_plan,"user_query":r.request,"timesignature":r.timesignature,
         "source_metadata":source_recipe.map(|s| serde_json::json!({
             "instrumental":s.instrumental, "lyrics":s.lyrics, "language":s.language
         }))
@@ -316,7 +361,7 @@ pub fn generate(
     r.language = plan["vocal_language"].as_str().unwrap_or("unknown").to_owned();
     r.timesignature = plan["timesignature"].as_str().unwrap_or_default().to_owned();
     let caption_origin = plan["caption_origin"].as_str().context("Missing caption origin")?.to_owned();
-    let device = plan["device"].as_str().context("Missing inference device")?.to_owned();
+
     let decode_started = Instant::now();
     let count = r.takes;
     r.takes = 1;
@@ -342,7 +387,9 @@ pub fn generate(
         recipe.seed = actual_seed;
         recipe.rendered = Some(RenderedSettings {
             caption_origin: caption_origin.clone(), bpm, target_duration,
-            actual_duration: a.sound.data.len() as f64 / RATE as f64, device: device.clone(),
+            actual_duration: a.sound.data.len() as f64 / RATE as f64,
+            device: take["device"].as_str().context("Missing take device")?.to_owned(),
+            precision: take["precision"].as_str().context("Missing take precision")?.to_owned(),
         });
         let source_name = clip.and_then(|c| p.assets.get(c.asset)).map(|a| a.name.as_str());
         let title = song_title(&r, &caption_origin, source_name);
@@ -394,6 +441,16 @@ fn splice(p: &Project, c: &Clip, take: &Asset, range: [f64; 2]) -> Result<Asset>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_stream_retains_rapid_stages_and_partial_lines() {
+        let mut offset = 0;
+        let first = b"\"Preparing\"\n\"Loading\"\n\"Render";
+        assert_eq!(progress_events(first, &mut offset), vec!["Preparing", "Loading"]);
+        let complete = b"\"Preparing\"\n\"Loading\"\n\"Rendering\"\n\"Decoding\"\n";
+        assert_eq!(progress_events(complete, &mut offset), vec!["Rendering", "Decoding"]);
+        assert!(progress_events(complete, &mut offset).is_empty());
+    }
     #[test]
     fn remix_duration_accepts_full_songs_without_silently_truncating() {
         assert!(validate_source_duration("cover", 300.).is_ok());
@@ -456,7 +513,7 @@ mod tests {
                 &locate(),
                 &p,
                 input,
-                false,
+                Precision::Auto,
                 &AtomicBool::new(false),
                 |msg| println!("{mode} {msg}"),
             )?

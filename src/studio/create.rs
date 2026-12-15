@@ -41,48 +41,12 @@ pub(super) struct CreateView {
     hide_chat_panel: bool,
     pub(super) manual: bool,
     scroll_top: bool,
-    feedback: Option<ComposeFeedback>,
+
 }
 
-struct ComposeFeedback {
-    request: String,
-    stages: Vec<String>,
-    error: Option<String>,
-}
-
-impl ComposeFeedback {
-    fn new(request: String) -> Self {
-        Self { request, stages: vec!["Preparing your request".into()], error: None }
-    }
-
-    fn progress(&mut self, stage: &str) {
-        if self.error.is_none() && !stage.trim().is_empty()
-            && self.stages.last().is_none_or(|previous| previous != stage)
-        {
-            self.stages.push(stage.to_owned());
-        }
-    }
-}
 impl CreateView {
-    pub(super) fn begin_feedback(&mut self, request: String) {
-        self.feedback = Some(ComposeFeedback::new(request));
+    pub(super) fn scroll_to_latest(&mut self) {
         self.scroll_top = true;
-    }
-    pub(super) fn waiting_for_song(&self) -> bool {
-        self.feedback.as_ref().is_some_and(|feedback| feedback.error.is_none())
-    }
-    pub(super) fn progress_feedback(&mut self, stage: &str) {
-        if let Some(feedback) = &mut self.feedback { feedback.progress(stage); }
-    }
-    pub(super) fn finish_feedback(&mut self, error: Option<String>) {
-        if let Some(error) = error {
-            if let Some(feedback) = &mut self.feedback { feedback.error = Some(error); }
-        } else {
-            self.feedback = None;
-        }
-    }
-    pub(super) fn clear_feedback(&mut self) {
-        self.feedback = None;
     }
     pub(super) fn select_new_take(&mut self, i: usize) {
         self.details = Some(i);
@@ -280,8 +244,6 @@ impl Studio {
                     self.p.select_chat(i);
                     if changed { self.mark_changed(); }
                     self.create.manual = self.p.draft_manual;
-                    self.create.clear_feedback();
-                    self.create.scroll_top = true;
                 }
             }
             Destination::Song(i) => {
@@ -366,7 +328,6 @@ impl Studio {
         }
         if self.rec.is_some() { return; }
         self.workspace(false);
-        self.create.clear_feedback();
         if let Some(index) = self.p.conversations.iter().rposition(|chat| chat.turns.iter().any(|turn| turn.takes.contains(&i))) {
             if self.p.active_chat != Some(index) { self.p.select_chat(index); }
         } else {
@@ -548,7 +509,6 @@ impl Studio {
         if self.busy() || self.rec.is_some() { return; }
         self.workspace(false);
         self.p.new_chat();
-        self.create.clear_feedback();
         self.create.manual = false;
         self.create.settings = false;
         self.create.advanced_open = false;
@@ -682,7 +642,6 @@ impl Studio {
                 if let Some(i) = delete {
                     self.p.delete_chat(i);
                     self.create.manual = self.p.draft_manual;
-                    self.create.clear_feedback();
                 }
             });
         });
@@ -739,7 +698,6 @@ impl Studio {
             self.p.draft_manual = self.create.manual;
             self.p.leave_chat();
             self.create.manual = self.p.draft_manual;
-            self.create.clear_feedback();
         }
     }
     fn songs_page(&mut self, ui: &mut Ui) {
@@ -799,7 +757,9 @@ impl Studio {
                     ui.vertical_centered(|ui| { ui.colored_label(DIM, RichText::new("Private, local music generation.").size(11.)); });
                 });
             });
-        let mut scroll = ScrollArea::vertical().id_salt("creation-conversation").auto_shrink([false, false]).stick_to_bottom(true);
+        let active = self.p.active_chat.filter(|&i| i < self.p.conversations.len());
+        let mut scroll = ScrollArea::vertical().id_salt(("creation-conversation", &self.managed_id, active))
+            .auto_shrink([false, false]).stick_to_bottom(true);
         if std::mem::take(&mut self.create.scroll_top) || std::mem::take(&mut self.create.reveal) {
             scroll = scroll.vertical_scroll_offset(f32::MAX);
         }
@@ -823,8 +783,7 @@ impl Studio {
                     ui.add_space(10.);
                     message_heading(ui, true, turn.finished_at);
                     if turn.pending {
-                        if let Some(feedback) = self.create.feedback.as_ref().filter(|feedback| feedback.request == turn.request) { self.feedback_bubble(ui, feedback); }
-                        else { ui.colored_label(DIM, "Waiting for generation"); }
+                        self.feedback_bubble(ui, turn, active.map(|chat| (chat, n)));
                     } else if let Some(error) = &turn.error {
                         info_card().show(ui, |ui| {
                             ui.add(Label::new(RichText::new(error).color(CORAL)).wrap());
@@ -859,37 +818,34 @@ impl Studio {
                     ui.add_space(16.);
                 });
             }
-            if self.job.as_ref().is_some_and(|job| !job.generating) || (self.error && self.create.feedback.is_none()) {
+            if self.job.as_ref().is_some_and(|job| !job.generating) || (self.error && !self.waiting_for_song()
+                && !turns.last().is_some_and(|turn| turn.error.as_deref() == Some(self.status.as_str()))) {
                 self.creation_status(ui);
             }
             ui.add_space(16.);
         }));
     }
-    fn feedback_bubble(&self, ui: &mut Ui, feedback: &ComposeFeedback) {
+    fn feedback_bubble(&self, ui: &mut Ui, turn: &ChatTurn, origin: Option<(usize, usize)>) {
         Card::new().fill(SURFACE).stroke(Stroke::new(1_f32, BORDER))
             .corner_radius(12).inner_margin(12).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if let Some(error) = &feedback.error {
-                    let cancelled = error == "Generation cancelled";
-                    ui.colored_label(if cancelled { DIM } else { CORAL },
-                        RichText::new(if cancelled { "Generation cancelled" } else { "Could not generate your song" }).strong());
-                    if !cancelled { ui.add(Label::new(error.as_str()).wrap()); }
-                    ui.colored_label(DIM, "Your prompt is still available to edit or retry.");
-                    return;
-                }
-                let cancelling = self.job.as_ref().is_some_and(|job| job.stop.load(Relaxed));
+                let job = self.job.as_ref().filter(|job| origin.is_some() && job.origin == origin);
+                let cancelling = job.is_some_and(|job| job.stop.load(Relaxed));
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    if job.is_some() { ui.spinner(); }
                     ui.label(RichText::new(if cancelling { "Cancelling generation…" } else { "Creating your song" }).strong().color(TEXT));
-                    if let Some(job) = &self.job {
+                    if let Some(job) = job {
                         label(ui, &format!("{} s elapsed", job.started.elapsed().as_secs()));
                     }
                 });
-                let (latest, previous) = feedback.stages.split_last().expect("Initial progress stage");
-                for stage in previous.iter().rev().take(5).rev() {
-                    ui.add(Label::new(RichText::new(format!("✓  {stage}")).size(12.).color(DIM)).wrap());
+                if let Some((latest, previous)) = turn.stages.split_last() {
+                    for stage in previous {
+                        ui.add(Label::new(RichText::new(stage).size(12.).color(DIM)).wrap());
+                    }
+                    ui.add(Label::new(RichText::new(latest).color(ACCENT).strong()).wrap());
+                } else {
+                    label(ui, "Preparing your request");
                 }
-                ui.add(Label::new(RichText::new(latest).color(ACCENT).strong()).wrap());
                 ui.add(Label::new(RichText::new("Running locally. Model loading and audio rendering may take a while.").size(12.).color(DIM)).wrap());
             });
     }
@@ -913,7 +869,7 @@ impl Studio {
                     ui.add_enabled_ui(!busy, |ui| self.source_ui(ui, false));
                     ui.add_space(6.);
                 }
-                let submit = if self.create.waiting_for_song() {
+                let submit = if self.waiting_for_song() {
                     ui.colored_label(DIM, "Creating your song…");
                     false
                 } else {
@@ -970,7 +926,7 @@ impl Studio {
         } else {
             let from_home = self.home;
             self.generate();
-            if from_home && self.create.waiting_for_song() {
+            if from_home && self.waiting_for_song() {
                 self.home = false;
                 self.create.songs = false;
             }
@@ -1398,6 +1354,7 @@ impl Studio {
             ui.label(format!("{tempo} · {} steps", r.steps));
             if let Some(rendered) = &r.rendered {
                 ui.label(format!("Target {:.1} s · Rendered {:.1} s", rendered.target_duration, rendered.actual_duration));
+                if !rendered.precision.is_empty() { label(ui, &format!("Inference precision: {}", rendered.precision)); }
                 ui.label(format!("{} · {}", rendered.device.to_uppercase(), match rendered.caption_origin.as_str() {
                     "planned" => "AI caption",
                     "formatted" => "AI formatted caption",
@@ -1569,16 +1526,23 @@ mod tests {
 
     #[test]
     fn progress_tracks_real_stages_without_duplicates() {
-        let mut feedback = ComposeFeedback::new("Make a song".into());
-        feedback.progress("Loading model");
-        feedback.progress("Loading model");
-        feedback.progress("");
-        feedback.progress("Rendering take 1 of 2");
-        assert_eq!(feedback.stages.len(), 3);
-        feedback.error = Some("Generation cancelled".into());
-        feedback.progress("Finalizing");
-        assert_eq!(feedback.stages.len(), 3);
-        assert_eq!(feedback.request, "Make a song");
+        let mut p = Project::default();
+        p.start_turn("Make a song".into());
+        let origin = p.pending_turn().unwrap();
+        p.new_chat();
+        p.start_turn("Make a song".into());
+        let turn = p.pending_turn_mut(origin).unwrap();
+        turn.progress("Loading model");
+        turn.progress("Loading model");
+        turn.progress("");
+        turn.progress("Rendering take 1 of 2");
+        assert_eq!(turn.stages.len(), 3);
+        turn.pending = false;
+        turn.error = Some("Generation cancelled".into());
+        turn.progress("Finalizing");
+        assert_eq!(turn.stages.len(), 3);
+        assert!(p.pending_turn_mut(origin).is_none());
+        assert_eq!(p.current_turn_mut().unwrap().stages, vec!["Preparing your request"]);
     }
 
     #[test]

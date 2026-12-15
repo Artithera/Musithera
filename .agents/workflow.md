@@ -4,7 +4,7 @@
 
 Translate the request into explicit acceptance criteria. Identify what is reported versus what has been verified. When repository access is available, read the latest relevant files and existing tests without changing remote state. For bug reports, trace the failure from the visible symptom through the state and execution path. Form competing explanations when the cause is uncertain; reproduce with a minimal case if practical.
 
-Present the intended behavior, likely root cause, affected files, approach, compatibility risks, and verification. State assumptions explicitly. Do not edit until the user approves; apply any amendments to the plan first. A routine implementation decision that fits the approved scope is not a new approval gate.
+Present the intended behavior, likely root cause, affected files, approach, compatibility risks, and verification. State assumptions explicitly. End ChatGPT planning responses with an Approve button that submits an approval message when interactive response controls are available, with ordinary text approval as a fallback. Do not edit until the user approves; apply any amendments to the plan first. A routine implementation decision that fits the approved scope is not a new approval gate.
 
 ## Phase 2: Implementation
 

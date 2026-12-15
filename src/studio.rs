@@ -57,6 +57,7 @@ struct Job {
     started: Instant,
     generating: bool,
     locking: bool,
+    origin: Option<(usize, usize)>,
 }
 impl Drop for Job {
     fn drop(&mut self) {
@@ -111,7 +112,7 @@ pub struct Studio {
     error: bool,
     root: PathBuf,
     ready: bool,
-    cpu: bool,
+    precision: engine::Precision,
     mixer: bool,
     roll: bool,
     octave: u8,
@@ -189,7 +190,7 @@ impl Studio {
             error: false,
             ready: engine::installed(&root),
             root,
-            cpu: false,
+            precision: preferences::load_precision(&engine::home()),
             mixer: false,
             roll: false,
             octave: 4,
@@ -327,6 +328,9 @@ impl Studio {
     fn busy(&self) -> bool {
         self.job.is_some()
     }
+    fn waiting_for_song(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| job.origin.is_some())
+    }
     fn spawn(
         &mut self,
         label: &str,
@@ -346,6 +350,7 @@ impl Studio {
             started: Instant::now(),
             generating,
             locking,
+            origin: if generating && !self.editor { self.p.pending_turn() } else { None },
         });
         self.info(label);
         std::thread::spawn(move || {
@@ -405,15 +410,15 @@ impl Studio {
         } else {
             clip.as_ref().map_or(0., |c| c.start)
         };
-        let cpu = self.cpu;
+        let precision = self.precision;
         if !editor {
             self.p.draft_manual = self.create.manual;
             self.p.start_turn(p.recipe.request.clone());
-            self.create.begin_feedback(p.recipe.request.clone());
+            self.create.scroll_to_latest();
             self.save_due = true;
         }
         self.spawn("Preparing your request", true, false, move |stop, tx| {
-            let assets = engine::generate(&root, &p, clip.as_ref(), cpu, &stop, |msg| {
+            let assets = engine::generate(&root, &p, clip.as_ref(), precision, &stop, |msg| {
                 let _ = tx.send(Event::Progress(msg));
             })?;
             Ok(if editor {
@@ -588,9 +593,6 @@ impl Studio {
                     return;
                 }
                 if generated {
-                    if let Some(turn) = self.p.current_turn_mut() {
-                        turn.takes = (first..first + count).collect();
-                    }
                     self.create.query.clear();
                     self.create.favorites = false;
                     self.create.reveal = true;
@@ -701,7 +703,6 @@ impl Studio {
             self.track = None;
             self.preview = None;
             self.create.clear_details();
-            self.create.clear_feedback();
             self.create.manual = self.p.draft_manual;
             self.mark_changed()
         }
@@ -740,52 +741,52 @@ impl Studio {
         }
     }
     fn poll(&mut self, ctx: &egui::Context) {
-        if let Some(job) = &self.job {
+        // Drain the queue in order. The originating turn, not the current page
+        // or an ephemeral feedback widget, owns all generation events.
+        for _ in 0..128 {
+            let Some(job) = &self.job else { break; };
             ctx.request_repaint_after(Duration::from_millis(100));
-            let compose_generation = job.generating && self.create.waiting_for_song();
+            let origin = job.origin;
             match job.rx.try_recv() {
                 Ok(Event::Progress(msg)) => {
-                    if compose_generation {
-                        self.create.progress_feedback(&msg);
-                        if let Some(turn) = self.p.current_turn_mut() {
-                            if turn.stages.last() != Some(&msg) { turn.stages.push(msg.clone()); }
-                        }
+                    if let Some(turn) = origin.and_then(|id| self.p.pending_turn_mut(id)) {
+                        turn.progress(&msg);
                         self.skip_history = true;
                         self.mark_changed();
                     }
                     self.info(msg);
                 }
-                Ok(Event::Finished(r)) => {
+                Ok(Event::Finished(result)) => {
                     self.job = None;
-                    match r {
+                    let first = self.p.assets.len();
+                    match result {
                         Ok(x) => self.apply(x),
                         Err(e) => self.fail(format!("{e:#}")),
                     }
-                    if compose_generation {
-                        let error = self.error.then(|| self.status.clone());
-                        if let Some(turn) = self.p.current_turn_mut() {
-                            turn.pending = false;
-                            turn.finished_at = unix_seconds();
-                            turn.error = error.clone();
-                        }
-                        self.create.finish_feedback(error);
+                    let error = self.error.then(|| self.status.clone());
+                    let end = self.p.assets.len();
+                    if let Some(turn) = origin.and_then(|id| self.p.pending_turn_mut(id)) {
+                        if error.is_none() { turn.takes = (first..end).collect(); }
+                        turn.pending = false;
+                        turn.finished_at = unix_seconds();
+                        turn.error = error;
                         self.mark_changed();
                     }
+                    break;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.job = None;
                     self.fail("Background task stopped");
-                    if compose_generation {
-                        if let Some(turn) = self.p.current_turn_mut() {
-                            turn.pending = false;
-                            turn.finished_at = unix_seconds();
-                            turn.error = Some(self.status.clone());
-                        }
-                        self.create.finish_feedback(Some(self.status.clone()));
+                    let error = self.status.clone();
+                    if let Some(turn) = origin.and_then(|id| self.p.pending_turn_mut(id)) {
+                        turn.pending = false;
+                        turn.finished_at = unix_seconds();
+                        turn.error = Some(error);
                         self.mark_changed();
                     }
+                    break;
                 }
-                _ => {}
+                Err(mpsc::TryRecvError::Empty) => break,
             }
         }
         if let Some((b, end, ..)) = &self.preview {

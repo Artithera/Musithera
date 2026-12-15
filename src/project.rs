@@ -23,6 +23,8 @@ pub fn frames(sec: f64) -> usize {
 /// Parameters actually sent to inference, not measured properties of the recording.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct RenderedSettings {
+    #[serde(default)]
+    pub precision: String,
     pub caption_origin: String,
     pub bpm: Option<u32>,
     pub target_duration: f64,
@@ -359,6 +361,16 @@ pub struct ChatTurn {
     #[serde(default)]
     pub pending: bool,
 }
+impl ChatTurn {
+    pub fn progress(&mut self, stage: &str) {
+        if self.pending && !stage.trim().is_empty()
+            && self.stages.last().is_none_or(|previous| previous != stage)
+        {
+            self.stages.push(stage.to_owned());
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Conversation {
     pub name: String,
@@ -514,9 +526,19 @@ impl Project {
             request, submitted_at: unix_seconds(), stages: vec!["Preparing your request".into()], pending: true, ..Default::default()
         });
     }
+    pub fn pending_turn(&self) -> Option<(usize, usize)> {
+        let chat = self.active_chat?;
+        let turns = &self.conversations.get(chat)?.turns;
+        let turn = turns.len().checked_sub(1)?;
+        turns[turn].pending.then_some((chat, turn))
+    }
+    pub fn pending_turn_mut(&mut self, (chat, turn): (usize, usize)) -> Option<&mut ChatTurn> {
+        self.conversations.get_mut(chat)?.turns.get_mut(turn).filter(|turn| turn.pending)
+    }
+    #[cfg(test)]
     pub fn current_turn_mut(&mut self) -> Option<&mut ChatTurn> {
-        self.active_chat.and_then(|i| self.conversations.get_mut(i))
-            .and_then(|chat| chat.turns.last_mut()).filter(|turn| turn.pending)
+        let origin = self.pending_turn()?;
+        self.pending_turn_mut(origin)
     }
     pub(crate) fn restore_chats(&mut self) {
         if !self.chats_initialized {

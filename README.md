@@ -54,13 +54,13 @@ checkpoints/Qwen3-Embedding-0.6B/model.safetensors
 checkpoints/vae/diffusion_pytorch_model.safetensors
 ```
 
-Automatic text-to-music creation requires the local planning checkpoint at `checkpoints/acestep-5Hz-lm-0.6B`. Automatic Remix and Repaint derive a target caption from the user's request first. The optional planner may format that caption, but a conservative ordered-token check rejects changes, omissions and unsupported additions. If the planner fails validation or is unavailable, the request-derived target remains the conditioning caption. Prior source captions and lyrics are never passed into target caption formatting. Choose **Manual** in creation Settings to generate without the planner. The planning model runs on CPU before the Turbo audio model loads, reducing simultaneous GPU memory demand. CUDA inference requests CPU offloading; use **CPU only** in the local engine settings when necessary. Hardware and checkpoint compatibility affect generation speed and feasibility.
+Automatic text-to-music creation requires the local planning checkpoint at `checkpoints/acestep-5Hz-lm-0.6B`. Automatic Remix and Repaint derive a target caption from the user's request first. The optional planner may format that caption, but a conservative ordered-token check rejects changes, omissions and unsupported additions. If the planner fails validation or is unavailable, the request-derived target remains the conditioning caption. Prior source captions and lyrics are never passed into target caption formatting. Choose **Manual** in creation Settings to generate without the planner. The planning model runs on CPU before the Turbo audio model loads, reducing simultaneous GPU memory demand. Engine Settings offers Automatic, CUDA FP16, CUDA FP32 and CPU FP32. CUDA uses CPU offloading. Automatic retries a nonfinite FP16/BF16 generation once with the same conditioning and seed in FP32, using CPU for GPUs below 12 GiB of total VRAM as a conservative memory heuristic. Explicit precision modes do not silently switch devices. Full precision can require substantially more memory or time. Hardware and checkpoint compatibility affect generation speed and feasibility.
 
 Engine discovery checks `MUSITHERA_ACE`, then the saved path in `%LOCALAPPDATA%\Musithera\engine.txt`, then the ACE-Step-1.5 directory beside the source checkout at build time. The application launches the selected installation's Python interpreter with offline Hugging Face and Transformers settings. It does not install packages or download models automatically.
 
 ## Performance
 
-Song artwork is prepared in the background and cached locally. A persistent Python worker imports the ACE Step runtime ahead of generation when the engine is configured. The worker reuses loaded models when memory permits, releases them under memory pressure and after three minutes of inactivity, and restarts on cancellation or runtime errors. Planning precision and the Turbo model are unchanged; automatic source transformations now include a caption formatting pass. The runtime reports CUDA compute capability and actionable memory errors.
+Song artwork is prepared in the background and cached locally. A persistent Python worker imports the ACE Step runtime ahead of generation when the engine is configured. The worker reuses loaded models when memory permits, releases them under memory pressure and after three minutes of inactivity, and restarts on cancellation or runtime errors. Planning precision and the Turbo model are unchanged; automatic source transformations now include a caption formatting pass. The runtime reports CUDA compute capability, effective weight precision, real inference stage descriptions and actionable memory errors. The latest runtime log is stored in `%LOCALAPPDATA%\\Musithera\\runtime.log`; the last failed worker log is retained separately as `last-failed-runtime.log`.
 
 Timings are recorded in `%LOCALAPPDATA%\Musithera\performance.log` for runtime imports, planning, model loading, take rendering, audio import, startup artwork and project storage. Actual performance depends on hardware, memory, model initialization and generation settings.
 
@@ -71,7 +71,7 @@ Musithera uses one charcoal and violet design system across Home, Chat, Songs, E
 ## Creating music
 
 1. Open **Home** to start a new conversation or **Chat** to continue one, describe the music you want, and press the send button or Ctrl+Enter. Include genre, mood, instruments, vocals, structure, tempo and intended duration where useful.
-2. Follow the Musithera response in the conversation. It displays a spinner, elapsed time and reported stages such as planning, loading models, rendering takes and importing audio. Cancel when needed. Errors appear in the conversation, and failed prompts remain available to edit or retry.
+2. Follow the Musithera response in the conversation. It displays a spinner, elapsed time and all distinct reported stages, including model loading, rendering, VAE decoding, numerical recovery and importing audio. Events belong to the originating chat turn and persist after completion; chat selection remains locked during an active generation. Cancel when needed. Errors appear in the conversation, and failed prompts remain available to edit or retry.
 3. Preview generated audio, open **Songs** to browse your library, or choose **Refine** to continue a song's musical direction. Use **New session** to clear the creation draft without deleting existing audio.
 4. Use **Settings → Manual** to control generation mode, instrumental/vocal settings, reference audio, duration, tempo, key, takes, seed, steps and shift directly.
 
@@ -155,6 +155,6 @@ cargo test --release --locked
 cargo clippy --release --all-targets --locked -- -D warnings
 ```
 
-Run `python tests/test_ace_adapter.py` for dependency-free mocked conditioning tests. These test planning logic, not model output.
+Run `python -m unittest discover -s tests -p "test_ace*.py"` for dependency-free mocked conditioning and recovery tests. These test planning logic, not model output.
 
 The optional `cargo test --release --locked local_round_trip -- --ignored --nocapture` runs actual local generation, remix and reconstruction when the engine and checkpoints are available. It checks nonempty output and duration, not subjective musical quality.

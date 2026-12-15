@@ -510,7 +510,21 @@ impl Studio {
                 Err(e) => self.fail(e.to_string()),
             }
         }
-        ui.checkbox(&mut self.cpu, "Use CPU only");
+        let old = self.precision;
+        ui.add_enabled_ui(!self.busy(), |ui| {
+            ComboBox::from_id_salt("inference-precision").selected_text(self.precision.label()).show_ui(ui, |ui| {
+                for mode in engine::Precision::ALL {
+                    ui.selectable_value(&mut self.precision, mode, mode.label());
+                }
+            });
+        });
+        if self.precision != old {
+            if let Err(error) = preferences::save_precision(&engine::home(), self.precision) {
+                self.precision = old;
+                self.fail(error.to_string());
+            }
+        }
+        ui.add(Label::new("Automatic retries numerical failures once with full precision. FP32 CUDA requires substantially more VRAM. CPU is full precision and can be very slow.").wrap());
         ui.label("The local runtime can reuse warm models between requests. Models are released under memory pressure or after inactivity. Only select a trusted installation.");
         ui.separator();
         section(ui, "Keyboard");

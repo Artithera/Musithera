@@ -24,30 +24,34 @@ class Progress:
     def __init__(self, job):
         self.job = job
         self.previous = None
+        self.last_message = None
         self.started = time.perf_counter()
+        self.lock = threading.RLock()
 
     def finish(self):
-        if self.previous is not None:
-            with (self.job / "timings.txt").open("a", encoding="utf-8") as f:
-                f.write(f"{self.previous}\t{time.perf_counter() - self.started:.6f}\n")
-            self.previous = None
+        with self.lock:
+            if self.previous is not None:
+                with (self.job / "timings.txt").open("a", encoding="utf-8") as f:
+                    f.write(f"{self.previous}\t{time.perf_counter() - self.started:.6f}\n")
+                self.previous = None
 
     def set(self, message, timing=None):
-        self.finish()
-        self.previous = timing or message
-        self.started = time.perf_counter()
-        path = self.job / "progress"
-        # A reader may have the previous file open on Windows. Retry replacement
-        # briefly; the fallback still leaves the actual current phase visible.
-        temp = self.job / "progress.tmp"
-        temp.write_text(message, encoding="utf-8")
-        for _ in range(3):
-            try:
-                os.replace(temp, path)
+        with self.lock:
+            if message == self.last_message:
                 return
-            except PermissionError:
-                time.sleep(0.01)
-        path.write_text(message, encoding="utf-8")
+            self.finish()
+            self.previous = timing or message
+            self.last_message = message
+            self.started = time.perf_counter()
+            # Append every distinct stage. Ignore incomplete lines until flushed.
+            with (self.job / "progress.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(message, ensure_ascii=False) + "\n")
+
+    def model_stage(self, _estimate=None, desc=None, **_kwargs):
+        # The upstream diffusion callback can report estimated percentages.
+        # Record its phase descriptions only; do not invent measured progress.
+        if isinstance(desc, str) and desc.strip():
+            self.set(desc.strip())
 
 
 def memory():
@@ -72,6 +76,7 @@ GIB = 1024 ** 3
 planner = None
 audio_handler = None
 audio_device = None
+audio_precision = None
 
 
 def release_planner():
@@ -84,9 +89,10 @@ def release_planner():
 
 
 def release_audio():
-    global audio_handler, audio_device
+    global audio_handler, audio_device, audio_precision
     audio_handler = None
     audio_device = None
+    audio_precision = None
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -348,11 +354,151 @@ def validate_conditioning(request):
         request["vocal_language"] = "unknown"
 
 
+class PrecisionHandler(AceStepHandler):
+    """Use the pinned ACE Step loader hooks to set precision before loading weights.
+
+    The upstream orchestrator selects dtype itself. This local subclass changes
+    only the loader entry and VAE dtype resolver, never the installed checkout.
+    """
+    def __init__(self, precision):
+        self.requested_precision = precision
+        super().__init__()
+
+    def _load_main_model_from_checkpoint(self, *args, **kwargs):
+        if self.requested_precision != "auto":
+            self.dtype = getattr(torch, self.requested_precision)
+        return super()._load_main_model_from_checkpoint(*args, **kwargs)
+
+    def _get_vae_dtype(self, *args, **kwargs):
+        if self.requested_precision == "float32":
+            return torch.float32
+        if self.requested_precision == "float16":
+            device = args[0] if args else kwargs.get("device", self.device)
+            return torch.float16 if str(device).startswith("cuda") else torch.float32
+        return super()._get_vae_dtype(*args, **kwargs)
+
+
+def select_precision(mode, cuda_available, capability=None):
+    if mode not in ("auto", "float16", "float32", "cpu"):
+        raise ValueError("Unknown inference precision")
+    if mode == "cpu" or (mode == "auto" and not cuda_available):
+        return "cpu", "float32"
+    if not cuda_available:
+        raise RuntimeError("CUDA is unavailable. Choose Automatic or CPU FP32.")
+    if mode == "auto":
+        return "cuda", "float16" if capability and capability[0] < 8 else "auto"
+    return "cuda", mode
+
+
+def recovery_precision(device, actual, total_vram):
+    if device != "cuda" or actual not in ("float16", "bfloat16"):
+        return None
+    # Full-precision DiT weights and activations can exceed an 8 GB card,
+    # even with the other components offloaded. Prefer CPU on smaller GPUs.
+    return ("cuda", "float32") if total_vram >= 12 * GIB else ("cpu", "float32")
+
+
+def numerical_failure(message):
+    text = str(message).lower()
+    return ("nan or inf latent" in text or "non-finite" in text
+            or "nonfinite" in text or "nan/inf" in text
+            or "non-finite audio" in text or "non-finite latent" in text)
+
+
+def load_audio_model(device, precision, progress):
+    global audio_handler, audio_device, audio_precision
+    if audio_handler is not None and (audio_device, audio_precision) != (device, precision):
+        progress.set("Releasing previous inference configuration")
+        release_audio()
+    if audio_handler is not None:
+        progress.set("Reusing warm ACE Step audio model")
+        return
+    if planner is not None and (device == "cpu" or memory()[1] < 6 * GIB):
+        progress.set("Releasing planner before loading audio model")
+        release_planner()
+    progress.set(f"Loading ACE Step audio model: {device.upper()} {precision.upper()}")
+    # Some newer upstream revisions also accept this environment variable.
+    # The verified loader hook handles the documented revision which does not.
+    previous = os.environ.get("ACESTEP_DTYPE")
+    if precision == "auto":
+        os.environ.pop("ACESTEP_DTYPE", None)
+    else:
+        os.environ["ACESTEP_DTYPE"] = precision
+    try:
+        candidate = PrecisionHandler(precision)
+        status, ready = candidate.initialize_service(
+            project_root=os.getcwd(),
+            config_path="acestep-v15-turbo",
+            device=device,
+            offload_to_cpu=device == "cuda",
+            offload_dit_to_cpu=device == "cuda",
+            use_flash_attention=False,
+        )
+        if not ready:
+            raise RuntimeError(status)
+        actual = str(candidate.dtype).removeprefix("torch.")
+        if precision != "auto" and actual != precision:
+            raise RuntimeError(f"Installed ACE Step did not honor {precision}: got {actual}. Choose a supported mode or CPU.")
+        if precision == "float32" and candidate._get_vae_dtype(device) != torch.float32:
+            raise RuntimeError("Installed ACE Step did not honor FP32 VAE precision")
+        # Verify the main weights, not only the dtype attribute.
+        weight = next((p for p in candidate.model.parameters() if p.is_floating_point()), None)
+        if weight is None or str(weight.dtype).removeprefix("torch.") != actual:
+            raise RuntimeError("ACE Step main model weight precision does not match the requested runtime precision")
+        audio_handler = candidate
+        audio_device, audio_precision = device, precision
+        progress.set(f"Initialized {device.upper()} inference with {actual.upper()} weights")
+    finally:
+        if previous is None:
+            os.environ.pop("ACESTEP_DTYPE", None)
+        else:
+            os.environ["ACESTEP_DTYPE"] = previous
+
+
+def render_take(job, request, mode, seed, index, takes, progress):
+    progress.set(f"Rendering take {index + 1} of {takes}")
+    params = GenerationParams(
+        **request,
+        seed=seed,
+        instruction=TASK_INSTRUCTIONS[mode],
+        thinking=False,
+        use_cot_metas=False,
+        use_cot_caption=False,
+        use_cot_language=False,
+        chunk_mask_mode="explicit" if mode == "repaint" else "auto",
+    )
+    config = GenerationConfig(batch_size=1, use_random_seed=False, seeds=[seed])
+    result = generate_music(audio_handler, None, params, config, progress=progress.model_stage)
+    if not result.success or not result.audios:
+        raise RuntimeError(result.error or result.status_message or "No audio returned")
+    audio = result.audios[0]
+    tensor = audio["tensor"].detach().cpu().float()
+    rate = int(audio["sample_rate"])
+    if tensor.ndim != 2 or tensor.shape[0] not in (1, 2) or tensor.shape[1] == 0 or not 8000 <= rate <= 192000:
+        raise RuntimeError("ACE Step returned invalid audio dimensions or sample rate")
+    if not torch.isfinite(tensor).all().item():
+        raise RuntimeError("ACE Step returned non-finite audio samples")
+    if torch.max(torch.abs(tensor)).item() <= 0.0001:
+        raise RuntimeError("ACE Step returned silent or near-silent audio")
+    progress.set(f"Saving rendered take {index + 1} of {takes}")
+    soundfile.write(str(job / f"{index}.wav"), tensor.numpy().T, rate, subtype="PCM_24")
+    actual_seed = audio.get("params", {}).get("seed")
+    try:
+        actual_seed = int(actual_seed)
+        if not 0 <= actual_seed <= 2147483647:
+            raise ValueError("Seed out of range")
+    except (TypeError, ValueError, OverflowError):
+        actual_seed = seed
+    (job / f"{index}.json").write_text(json.dumps({
+        "seed": actual_seed, "device": audio_device,
+        "precision": str(audio_handler.dtype).removeprefix("torch."),
+    }), encoding="utf-8")
+
+
 def run(job, progress):
-    global audio_handler, audio_device
     progress.set("Preparing generation request")
     request = json.loads((job / "request.json").read_text(encoding="utf-8"))
-    cpu = request.pop("cpu") or not torch.cuda.is_available()
+    setting = request.pop("precision", "cpu" if request.pop("cpu", False) else "auto")
     takes = request.pop("takes")
     seed = request.pop("seed")
     mode = request["task_type"]
@@ -365,72 +511,38 @@ def run(job, progress):
         request["src_audio"] = str(job / "source.wav")
     elif (job / "reference.wav").is_file():
         request["reference_audio"] = str(job / "reference.wav")
-    device = "cpu" if cpu else "cuda"
-    if not cpu:
-        major, minor = torch.cuda.get_device_capability()
-        progress.set(f"CUDA device capability {major}.{minor}")
+    cuda = torch.cuda.is_available()
+    capability = torch.cuda.get_device_capability() if cuda else None
+    device, precision = select_precision(setting, cuda, capability)
+    total_vram = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory if device == "cuda" else 0
+    if device == "cuda":
+        progress.set(f"CUDA compute capability {capability[0]}.{capability[1]}")
     (job / "plan.json").write_text(json.dumps({
         **request, "caption_origin": origin, "device": device
     }, ensure_ascii=False), encoding="utf-8")
-    if audio_handler is not None and audio_device != device:
-        progress.set("Switching audio inference device")
-        release_audio()
-    if audio_handler is None:
-        if planner is not None and memory()[1] < 6 * GIB:
-            progress.set("Releasing planner before loading audio model")
-            release_planner()
-        progress.set("Loading local ACE Step audio generation model (" + ("CPU" if cpu else "CUDA with CPU offload") + ")")
-        audio_handler = AceStepHandler()
-        status, ready = audio_handler.initialize_service(
-            project_root=os.getcwd(),
-            config_path="acestep-v15-turbo",
-            device=device,
-            offload_to_cpu=not cpu,
-            offload_dit_to_cpu=not cpu,
-            use_flash_attention=False,
-        )
-        if not ready:
-            raise RuntimeError(status)
-        audio_device = device
-    else:
-        progress.set("Reusing warm ACE Step audio model")
+    load_audio_model(device, precision, progress)
+    recovered = False
     for i in range(takes):
-        progress.set(str(i + 1), f"Rendering take {i + 1} of {takes}")
-        params = GenerationParams(
-            **request,
-            seed=seed + i,
-            instruction=TASK_INSTRUCTIONS[mode],
-            thinking=False,
-            use_cot_metas=False,
-            use_cot_caption=False,
-            use_cot_language=False,
-            chunk_mask_mode="explicit" if mode == "repaint" else "auto",
-        )
-        config = GenerationConfig(batch_size=1, use_random_seed=False, seeds=[seed + i])
-        result = generate_music(audio_handler, None, params, config)
-        if not result.success or not result.audios:
-            raise RuntimeError(result.error or result.status_message)
-        audio = result.audios[0]
-        progress.set(f"Saving rendered take {i + 1} of {takes}")
-        tensor = audio["tensor"].detach().cpu().float()
-        rate = int(audio["sample_rate"])
-        if tensor.ndim != 2 or tensor.shape[0] not in (1, 2) or tensor.shape[1] == 0 or not 8000 <= rate <= 192000:
-            raise RuntimeError("ACE Step returned invalid audio dimensions or sample rate")
-        if not torch.isfinite(tensor).all().item():
-            raise RuntimeError("ACE Step returned non-finite audio samples")
-        if torch.max(torch.abs(tensor)).item() <= 0.0001:
-            raise RuntimeError("ACE Step returned silent or near-silent audio")
-        samples = tensor.numpy().T
-        soundfile.write(str(job / f"{i}.wav"), samples, rate, subtype="PCM_24")
-        actual_seed = audio.get("params", {}).get("seed")
+        failure = None
         try:
-            actual_seed = int(actual_seed)
-            if not 0 <= actual_seed <= 2147483647:
-                raise ValueError("Seed out of range")
-        except (TypeError, ValueError, OverflowError):
-            actual_seed = seed + i
-        (job / f"{i}.json").write_text(json.dumps({"seed": actual_seed}), encoding="utf-8")
-        del result, audio, samples, tensor
+            render_take(job, request, mode, seed + i, i, takes, progress)
+        except Exception as exc:
+            actual = str(audio_handler.dtype).removeprefix("torch.")
+            fallback = recovery_precision(device, actual, total_vram)
+            if setting != "auto" or recovered or not numerical_failure(exc) or fallback is None:
+                raise
+            # Keep only the string; do not retain a traceback holding GPU tensors.
+            failure = str(exc)
+        if failure is not None:
+            print(f"Numerical failure before recovery: {failure}", file=sys.stderr, flush=True)
+            progress.set(f"{actual.upper()} numerical instability detected; releasing failed model")
+            release_audio()
+            device, precision = fallback
+            recovered = True
+            progress.set(f"Recovery 1 of 1: retrying same take and seed with {device.upper()} FP32")
+            load_audio_model(device, precision, progress)
+            render_take(job, request, mode, seed + i, i, takes, progress)
+            progress.set("Numerical recovery succeeded")
     if memory()[1] < 2 * GIB:
         progress.set("Releasing models under memory pressure")
         release_planner()
