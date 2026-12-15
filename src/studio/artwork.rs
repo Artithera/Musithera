@@ -1,4 +1,4 @@
-use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
+use eframe::egui::ColorImage;
 
 type Rgb = [f32; 3];
 fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
@@ -114,10 +114,14 @@ fn landscape(index: usize, x: f32, y: f32) -> Rgb {
     mix(rgb, [9., 11., 19.], ((y - 0.48) * 1.85).max(0.))
 }
 
-pub fn textures(ctx: &Context) -> Vec<TextureHandle> {
+pub fn images() -> Vec<ColorImage> {
     (0..5)
         .map(|i| {
             let [w, h] = if i == 0 { [1440, 440] } else { [432, 264] };
+            let cache = crate::engine::home().join("Artwork").join(format!("v1-{i}.rgb"));
+            if let Ok(bytes) = std::fs::read(&cache) && bytes.len() == w * h * 3 {
+                return ColorImage::from_rgb([w, h], &bytes);
+            }
             let mut bytes = Vec::with_capacity(w * h * 3);
             for y in 0..h {
                 for x in 0..w {
@@ -134,11 +138,13 @@ pub fn textures(ctx: &Context) -> Vec<TextureHandle> {
                     bytes.extend(color.map(|c| (c + (g - 0.5) * 7.) as u8))
                 }
             }
-            ctx.load_texture(
-                format!("studio-art-{i}"),
-                ColorImage::from_rgb([w, h], &bytes),
-                TextureOptions::LINEAR,
-            )
+            if let Some(parent) = cache.parent() && std::fs::create_dir_all(parent).is_ok() {
+                use std::io::Write;
+                if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(parent) && tmp.write_all(&bytes).is_ok() {
+                    let _ = tmp.persist(&cache);
+                }
+            }
+            ColorImage::from_rgb([w, h], &bytes)
         })
         .collect()
 }

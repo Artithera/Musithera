@@ -10,6 +10,7 @@
 | `src/studio/panels.rs` | Shared visual tokens, Editor layout, mixer, inspector and engine controls |
 | `src/studio/timeline.rs`, `roll.rs`, `artwork.rs` (under `src/studio/`) | Timeline, piano roll and local artwork |
 | `src/studio/preferences.rs` | Persistent playback monitor volume |
+| `src/studio/storage.rs` | Managed project catalog, autosave, active project and Trash |
 | `src/project.rs` | Project/recipe/asset/clip models, validation, decoding and portable media |
 | `src/audio.rs`, `notes.rs`, `record.rs` | DSP, playback, note rendering and recording |
 | `src/engine.rs`, `src/ace.py` | ACE Step process integration, local planning, inference and imported takes |
@@ -18,9 +19,9 @@
 
 ## State and persistence
 
-Studio owns the live application and project state. Compose builds conversation lineages from generated assets and recipe parent IDs. Do not introduce a parallel session store or silently change project schemas. If a schema change is approved, support existing projects through explicit migration or compatible defaults and regression tests.
+Studio owns the live application and project state. Compose conversations and turns live in the existing .muse schema, with compatible defaults and a one-time migration from legacy recipe lineages. Managed projects are stored separately under the local Projects directory; portable Save as remains available. Share transcript snapshots with copy-on-write storage and preserve result indices when forgetting assets.
 
-A project is a .muse file with adjacent .media content-addressed WAV files. Validate media IDs, bounds, indices and frame counts. Preserve data on failed saves and use atomic replacement for persisted preferences and project files. Recovery uses the shared local snapshot. Local app preferences live in the directory returned by `engine::home()` (%LOCALAPPDATA%\\Musithera on Windows); engine.txt and volume.txt are independent of project state. Monitor volume is separate from mix gain and exports.
+A project is a .muse file with adjacent .media content-addressed WAV files. Validate media IDs, bounds, indices and frame counts. Preserve data on failed saves and use atomic replacement for persisted preferences and project files. Managed projects autosave incrementally; legacy recovery remains importable. Local app preferences live in the directory returned by `engine::home()` (%LOCALAPPDATA%\\Musithera on Windows); engine.txt and volume.txt are independent of project state. Monitor volume is separate from mix gain and exports.
 
 ## Jobs, audio and inference
 
@@ -28,7 +29,7 @@ Long-running operations use background jobs, progress events, and completion eve
 
 Audio uses stereo 48 kHz project frames and decoded source media, with limits in project.rs. Preserve sample accuracy, export precision, mix semantics, and source audio outside repaint selections. Avoid copying full audio buffers unnecessarily. Do not trade fidelity for speed without approval.
 
-The embedded Python adapter runs from a separately installed, trusted ACE Step 1.5 environment. Automatic Compose uses the local 0.6B planning model on CPU before Turbo audio generation; manual mode skips planning. Preserve the offline environment, model selection, source requirements, CPU fallback, CUDA offload and cancellation behavior. Verify dependency API compatibility before changing inference calls. Do not install packages, download weights or send audio to remote services without authorization.
+The embedded Python adapter runs from a separately installed, trusted ACE Step 1.5 environment. Automatic Compose uses the local 0.6B planning model on CPU before Turbo audio generation; manual mode skips planning. A persistent Python worker handles one generation at a time; retain models only when memory allows, release them on idle or memory pressure and restart after cancellation or failure. Preserve the offline environment, model selection, source requirements, CPU fallback, CUDA offload and cancellation behavior. Verify dependency API compatibility before changing inference calls. Do not install packages, download weights or send audio to remote services without authorization.
 
 ## Build system
 

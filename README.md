@@ -57,6 +57,12 @@ Default AI creation also requires the local planning checkpoint at `checkpoints/
 
 Engine discovery checks `MUSITHERA_ACE`, then the saved path in `%LOCALAPPDATA%\Musithera\engine.txt`, then the ACE-Step-1.5 directory beside the source checkout at build time. The application launches the selected installation's Python interpreter with offline Hugging Face and Transformers settings. It does not install packages or download models automatically.
 
+## Performance
+
+Compose artwork is prepared in the background and cached locally. A persistent Python worker imports the ACE Step runtime ahead of generation when the engine is configured. The worker reuses loaded models when memory permits, releases them under memory pressure and after three minutes of inactivity, and restarts on cancellation or runtime errors. The planning precision and audio generation settings are unchanged.
+
+Timings are recorded in `%LOCALAPPDATA%\Musithera\performance.log` for runtime imports, planning, model loading, take rendering, audio import, startup artwork and project storage. Actual performance depends on hardware, memory, model initialization and generation settings.
+
 ## Creating music
 
 1. Open **Compose**, describe the music you want, and press the send button or Ctrl+Enter. Include genre, mood, instruments, vocals, structure, tempo and intended duration where useful.
@@ -81,9 +87,9 @@ Import or drop audio files, or use **Rec** to record the Windows default input. 
 
 ## Projects and recovery
 
-Save a `.muse` project and keep its adjacent `.media` directory with it. The project stores arrangement, media references, mixer state, generation settings and the piano roll sketch. Media is stored as float WAV with content hashes. Move both together to keep a portable project without needing the original imported files.
+Projects and their Compose conversations are saved automatically under `%LOCALAPPDATA%\Musithera\Projects`. The last active project is restored on startup. Create or switch projects from the navigation, rename them with the project name field, and manage saved conversations in Sessions. Deleting a session leaves its audio in Songs; inactive projects can be moved to the local Trash. Use **Save as** to export a portable `.muse` project and keep its adjacent `.media` directory with it. The project stores arrangement, media references, mixer state, generation settings and the piano roll sketch. Media is stored as float WAV with content hashes. Move both together to keep a portable project without needing the original imported files.
 
-After three seconds without edits, the application schedules a background recovery snapshot under `%LOCALAPPDATA%\Musithera`. Select **Project → Recover last session** to open it. Recovery is a single shared snapshot, not a version history; save named projects to retain previous versions. Media and undo history can consume significant disk space and memory.
+Autosave runs in the background after a short idle period and completes before closing or switching projects. Existing media files are reused rather than rewritten. Legacy recovery snapshots remain importable through **Project → Recover last session**. Interrupted requests are marked as interrupted on restore. Save portable copies for separate backups. Media and undo history can consume significant disk space and memory.
 
 ## Keyboard shortcuts
 

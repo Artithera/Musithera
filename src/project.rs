@@ -295,6 +295,47 @@ impl Track {
         }
     }
 }
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ChatTurn {
+    pub request: String,
+    #[serde(default)]
+    pub stages: Vec<String>,
+    #[serde(default)]
+    pub takes: Vec<usize>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub pending: bool,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Conversation {
+    pub name: String,
+    #[serde(default)]
+    pub draft: Recipe,
+    #[serde(default)]
+    pub manual: bool,
+    #[serde(default)]
+    pub turns: Vec<ChatTurn>,
+}
+// Share the transcript between frame snapshots and undo history. Copy only
+// on edits, rather than cloning and comparing every message on every repaint.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Conversations(Arc<Vec<Conversation>>);
+
+impl std::ops::Deref for Conversations {
+    type Target = Vec<Conversation>;
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+impl std::ops::DerefMut for Conversations {
+    fn deref_mut(&mut self) -> &mut Self::Target { Arc::make_mut(&mut self.0) }
+}
+impl PartialEq for Conversations {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0.as_ref() == other.0.as_ref()
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Project {
     version: u32,
@@ -308,6 +349,14 @@ pub struct Project {
     pub region: [f64; 2],
     #[serde(default)]
     pub sketch: crate::notes::Sketch,
+    #[serde(default)]
+    pub conversations: Conversations,
+    #[serde(default)]
+    pub active_chat: Option<usize>,
+    #[serde(default)]
+    pub draft_manual: bool,
+    #[serde(default)]
+    chats_initialized: bool,
 }
 impl Default for Project {
     fn default() -> Self {
@@ -321,10 +370,109 @@ impl Default for Project {
             draft: Recipe::default(),
             region: [0., 10.],
             sketch: Default::default(),
+            conversations: Conversations::default(),
+            active_chat: None,
+            draft_manual: false,
+            chats_initialized: true,
         }
     }
 }
 impl Project {
+    pub fn remember_draft(&mut self) {
+        if let Some(chat) = self.active_chat.and_then(|i| self.conversations.get_mut(i)) {
+            chat.draft = self.draft.clone();
+            chat.manual = self.draft_manual;
+        }
+    }
+    pub fn select_chat(&mut self, index: usize) {
+        if index >= self.conversations.len() || self.active_chat == Some(index) { return; }
+        self.remember_draft();
+        self.active_chat = Some(index);
+        self.draft = self.conversations[index].draft.clone();
+        self.draft_manual = self.conversations[index].manual;
+    }
+    pub fn new_chat(&mut self) -> usize {
+        self.remember_draft();
+        let index = self.conversations.len();
+        self.conversations.push(Conversation {
+            name: "New session".into(), ..Default::default()
+        });
+        self.active_chat = Some(index);
+        self.draft = Recipe::default();
+        self.draft_manual = false;
+        index
+    }
+    pub fn delete_chat(&mut self, index: usize) {
+        if index >= self.conversations.len() { return; }
+        self.remember_draft();
+        self.conversations.remove(index);
+        match self.active_chat {
+            Some(i) if i == index => {
+                self.active_chat = None;
+                self.draft = Recipe::default();
+                self.draft_manual = false;
+            }
+            Some(i) if i > index => self.active_chat = Some(i - 1),
+            _ => {}
+        }
+    }
+    pub fn start_turn(&mut self, request: String) {
+        if self.active_chat.is_none_or(|i| i >= self.conversations.len()) {
+            let draft = self.draft.clone();
+            let manual = self.draft_manual;
+            self.new_chat();
+            self.draft = draft;
+            self.draft_manual = manual;
+        }
+        let chat = &mut self.conversations[self.active_chat.unwrap()];
+        if chat.turns.is_empty() && chat.name == "New session" {
+            chat.name = request.lines().next().unwrap_or("New session").chars().take(64).collect();
+        }
+        chat.turns.push(ChatTurn {
+            request, stages: vec!["Preparing your request".into()], pending: true, ..Default::default()
+        });
+    }
+    pub fn current_turn_mut(&mut self) -> Option<&mut ChatTurn> {
+        self.active_chat.and_then(|i| self.conversations.get_mut(i))
+            .and_then(|chat| chat.turns.last_mut()).filter(|turn| turn.pending)
+    }
+    pub(crate) fn restore_chats(&mut self) {
+        if !self.chats_initialized {
+            let mut roots = std::collections::HashMap::<String, usize>::new();
+            for (i, asset) in self.assets.iter().enumerate() {
+                let Some(recipe) = &asset.recipe else { continue };
+                let index = recipe.parent.as_ref().and_then(|id| roots.get(id)).copied()
+                    .unwrap_or_else(|| {
+                        let index = self.conversations.len();
+                        self.conversations.push(Conversation { name: asset.name.clone(), ..Default::default() });
+                        index
+                    });
+                roots.insert(asset.id.clone(), index);
+                let chat = &mut self.conversations[index];
+                let request = if recipe.request.is_empty() { &recipe.prompt } else { &recipe.request };
+                chat.turns.push(ChatTurn { request: request.clone(), takes: vec![i], ..Default::default() });
+                chat.draft = recipe.clone();
+                chat.draft.parent = Some(asset.id.clone());
+                chat.draft.prompt.clear();
+                chat.draft.title.clear();
+                chat.draft.random = true;
+            }
+            self.active_chat = self.draft.parent.as_ref().and_then(|id| roots.get(id)).copied();
+            self.chats_initialized = true;
+        }
+        if self.active_chat.is_some_and(|i| i >= self.conversations.len()) {
+            self.active_chat = None;
+        }
+        for chat in self.conversations.iter_mut() {
+            for turn in &mut chat.turns {
+                if turn.pending {
+                    turn.pending = false;
+                    turn.error = Some("Generation interrupted before completion. You can retry.".into());
+                }
+                turn.takes.retain(|&i| i < self.assets.len() && self.assets[i].recipe.is_some());
+            }
+        }
+    }
     pub fn length(&self) -> f64 {
         self.tracks
             .iter()
@@ -367,6 +515,7 @@ impl Project {
             .filter(|(i, _)| *i != index)
             .filter_map(|(_, a)| a.recipe.as_ref())
             .chain([&self.recipe, &self.draft])
+            .chain(self.conversations.iter().map(|chat| &chat.draft))
             .any(|r| {
                 r.input.as_ref().is_some_and(|input| input.id == asset.id)
                     || r.parent.as_ref() == Some(&asset.id)
@@ -378,6 +527,12 @@ impl Project {
             return false;
         }
         self.assets.remove(index);
+        for chat in self.conversations.iter_mut() {
+            for turn in &mut chat.turns {
+                turn.takes.retain(|&i| i != index);
+                for i in &mut turn.takes { if *i > index { *i -= 1; } }
+            }
+        }
         for c in self.tracks.iter_mut().flat_map(|t| &mut t.clips) {
             if c.asset > index {
                 c.asset -= 1;
@@ -392,6 +547,7 @@ impl Project {
             .iter()
             .filter_map(|a| a.recipe.as_ref())
             .chain([&self.recipe, &self.draft])
+            .chain(self.conversations.iter().map(|chat| &chat.draft))
         {
             ensure!(
                 (30..=300).contains(&r.bpm)
@@ -508,6 +664,7 @@ impl Project {
             a.sound = restored.sound;
         }
         p.validate()?;
+        p.restore_chats();
         Ok(p)
     }
 }
@@ -520,5 +677,57 @@ impl PartialEq for Asset {
             && self.name == other.name
             && self.recipe == other.recipe
             && self.favorite == other.favorite
+    }
+}
+
+#[cfg(test)]
+mod chat_tests {
+    use super::*;
+    #[test]
+    fn conversations_restore_results_drafts_and_interrupted_requests() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Test.muse");
+        let mut p = Project::default();
+        p.new_chat();
+        p.draft.prompt = "First request".into();
+        p.start_turn(p.draft.prompt.clone());
+        p.assets.push(Asset::from_frames("Take".into(), vec![[0.1; 2]; 64], Some(Recipe::default()))?);
+        let turn = p.current_turn_mut().unwrap();
+        turn.takes.push(0);
+        turn.pending = false;
+        p.new_chat();
+        p.draft.prompt = "Second request".into();
+        p.start_turn(p.draft.prompt.clone());
+        p.save(&path)?;
+        let mut restored = Project::load(&path)?;
+        assert_eq!(restored.conversations.len(), 2);
+        assert_eq!(restored.active_chat, Some(1));
+        assert_eq!(restored.conversations[0].turns[0].takes, vec![0]);
+        assert!(restored.conversations[1].turns[0].error.is_some());
+        restored.select_chat(0);
+        assert_eq!(restored.draft.prompt, "First request");
+        restored.delete_chat(0);
+        assert_eq!(restored.assets.len(), 1);
+        Ok(())
+    }
+    #[test]
+    fn legacy_recipe_history_is_migrated_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("Legacy.muse");
+        let mut p = Project::default();
+        let mut recipe = Recipe::default();
+        recipe.prompt = "Legacy song".into();
+        p.assets.push(Asset::from_frames("Legacy".into(), vec![[0.1; 2]; 64], Some(recipe))?);
+        p.save(&path)?;
+        let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let object = json.as_object_mut().unwrap();
+        for key in ["conversations", "active_chat", "draft_manual", "chats_initialized"] { object.remove(key); }
+        fs::write(&path, serde_json::to_vec(&json)?)?;
+        let mut loaded = Project::load(&path)?;
+        assert_eq!(loaded.conversations[0].turns[0].request, "Legacy song");
+        loaded.delete_chat(0);
+        loaded.save(&path)?;
+        assert!(Project::load(&path)?.conversations.is_empty());
+        Ok(())
     }
 }

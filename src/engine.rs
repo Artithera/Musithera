@@ -4,11 +4,158 @@ use std::{
     env,
     fs::{self, File},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    io::{Read, Seek, SeekFrom, Write},
+    process::{Child, Command, Stdio},
+    sync::{Mutex, atomic::{AtomicBool, Ordering::Relaxed}},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+pub fn record_timing(label: &str, duration: Duration) {
+    let dir = home();
+    if fs::create_dir_all(&dir).is_ok() {
+        if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(dir.join("performance.log")) {
+            let _ = writeln!(file, "{label}: {:.3}s", duration.as_secs_f64());
+        }
+    }
+}
+
+struct Worker {
+    child: Child,
+    root: PathBuf,
+    files: tempfile::TempDir,
+    reported_startup: bool,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Worker {
+    fn start(root: &Path) -> Result<Self> {
+        let files = tempfile::Builder::new().prefix("musithera-runtime").tempdir()?;
+        let log = File::create(files.path().join("runtime.log"))?;
+        let mut cmd = Command::new(root.join(".venv/Scripts/python.exe"));
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let child = cmd.current_dir(root)
+            .arg("-u").arg("-c").arg(include_str!("ace.py"))
+            .arg("--worker").arg(files.path())
+            .env("HF_HUB_OFFLINE", "1")
+            .env("TRANSFORMERS_OFFLINE", "1")
+            .env("HF_HUB_DISABLE_TELEMETRY", "1")
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .env("PYTHONUTF8", "1")
+            .stdout(log.try_clone()?).stderr(log).stdin(Stdio::piped())
+            .spawn().context("Cannot start ACE Step")?;
+        Ok(Self { child, root: root.to_path_buf(), files, reported_startup: false })
+    }
+
+    fn usable(&mut self, root: &Path) -> bool {
+        self.root == root && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn failure(&self) -> String {
+        let mut tail = Vec::new();
+        if let Ok(mut f) = File::open(self.files.path().join("runtime.log")) {
+            if let Ok(size) = f.metadata().map(|m| m.len()) {
+                if f.seek(SeekFrom::Start(size.saturating_sub(8192))).is_ok() {
+                    let _ = f.read_to_end(&mut tail);
+                }
+            }
+        }
+        let log = String::from_utf8_lossy(&tail);
+        log.lines().rev().find(|s| s.contains("Error:"))
+            .or_else(|| log.lines().last()).unwrap_or("Local runtime exited")
+            .chars().take(1200).collect()
+    }
+
+    fn report_startup(&mut self) {
+        if !self.reported_startup
+            && let Ok(value) = fs::read_to_string(self.files.path().join("ready"))
+            && let Ok(seconds) = value.trim().parse::<f64>()
+            && seconds.is_finite() && (0.0..=86400.0).contains(&seconds)
+        {
+            record_timing("Python runtime imports", Duration::from_secs_f64(seconds));
+            self.reported_startup = true;
+        }
+    }
+
+    fn run(&mut self, dir: &Path, takes: u32, cancel: &AtomicBool, progress: &impl Fn(String)) -> Result<()> {
+        self.report_startup();
+        progress(if self.reported_startup { "Reusing local ACE Step runtime".into() } else { "Waiting for local ACE Step runtime".into() });
+        let message = serde_json::to_string(dir)?;
+        let input = self.child.stdin.as_mut().context("Local runtime input unavailable")?;
+        writeln!(input, "{message}").context("Cannot submit request to local runtime")?;
+        input.flush()?;
+        let mut previous = String::new();
+        loop {
+            ensure!(!cancel.load(Relaxed), "Generation cancelled");
+            self.report_startup();
+            if let Ok(n) = fs::read_to_string(dir.join("progress"))
+                && !n.trim().is_empty() && n != previous
+            {
+                progress(if n.parse::<u32>().is_ok() { format!("Rendering take {n} of {takes}") } else { n.clone() });
+                previous = n;
+            }
+            if dir.join("result.json").is_file() {
+                let result: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("result.json"))?)?;
+                if let Ok(timings) = fs::read_to_string(dir.join("timings.txt")) {
+                    for line in timings.lines() {
+                        if let Some((label, seconds)) = line.rsplit_once('\t')
+                            && let Ok(seconds) = seconds.parse::<f64>()
+                            && seconds.is_finite() && (0.0..=86400.0).contains(&seconds)
+                        {
+                            record_timing(label, Duration::from_secs_f64(seconds));
+                        }
+                    }
+                }
+                ensure!(result["success"].as_bool() == Some(true), "ACE Step failed. {}", result["error"].as_str().unwrap_or("Unknown runtime error"));
+                return Ok(());
+            }
+            if self.child.try_wait()?.is_some() {
+                bail!("ACE Step failed. {}", self.failure());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+static WORKER: Mutex<Option<Worker>> = Mutex::new(None);
+
+// Only import the runtime speculatively. Never load model weights before a request.
+pub fn warm(root: &Path) {
+    if !installed(root) { return; }
+    if let Ok(mut slot) = WORKER.try_lock() {
+        if slot.as_mut().is_some_and(|w| w.usable(root)) { return; }
+        *slot = None;
+        *slot = Worker::start(root).ok();
+    }
+}
+
+pub fn shutdown() {
+    if let Ok(mut slot) = WORKER.try_lock() { *slot = None; }
+}
+
+fn run_worker(root: &Path, dir: &Path, takes: u32, cancel: &AtomicBool, progress: &impl Fn(String)) -> Result<()> {
+    let mut slot = WORKER.lock().map_err(|_| anyhow::anyhow!("Local runtime lock poisoned"))?;
+    ensure!(!cancel.load(Relaxed), "Generation cancelled");
+    if !slot.as_mut().is_some_and(|worker| worker.usable(root)) {
+        *slot = None;
+        progress("Starting local ACE Step runtime".into());
+        *slot = Some(Worker::start(root)?);
+    }
+    let result = slot.as_mut().unwrap().run(dir, takes, cancel, progress);
+    // Cancellation or a failed request can leave model state inconsistent.
+    if result.is_err() { *slot = None; }
+    result
+}
 
 pub fn home() -> PathBuf {
     env::var_os("LOCALAPPDATA")
@@ -60,6 +207,7 @@ pub fn generate(
         installed(root),
         "Select the local ACE Step installation under Engine"
     );
+    let started = Instant::now();
     progress("Validating generation settings".into());
     let job = tempfile::Builder::new().prefix("musithera").tempdir()?;
     let dir = job.path();
@@ -128,63 +276,9 @@ pub fn generate(
         "takes":r.takes,"cpu":cpu,"auto_plan":r.auto_plan,"user_query":r.request,"timesignature":r.timesignature
     });
     fs::write(dir.join("request.json"), serde_json::to_vec(&payload)?)?;
-    let log = dir.join("engine.log");
-    let file = File::create(&log)?;
-    let mut cmd = Command::new(root.join(".venv/Scripts/python.exe"));
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    ensure!(!cancel.load(Relaxed), "Generation cancelled");
-    progress("Starting local ACE Step runtime".into());
-    let mut child = cmd
-        .current_dir(root)
-        .arg("-c")
-        .arg(include_str!("ace.py"))
-        .arg(dir)
-        .env("HF_HUB_OFFLINE", "1")
-        .env("TRANSFORMERS_OFFLINE", "1")
-        .env("HF_HUB_DISABLE_TELEMETRY", "1")
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("PYTHONUTF8", "1")
-        .stdout(file.try_clone()?)
-        .stderr(file)
-        .stdin(Stdio::null())
-        .spawn()
-        .context("Cannot start ACE Step")?;
-    let mut take = String::new();
-    loop {
-        if cancel.load(Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("Generation cancelled")
-        }
-        if let Some(exit) = child.try_wait()? {
-            if !exit.success() {
-                let info = fs::read_to_string(&log).unwrap_or_default();
-                let error = info
-                    .lines()
-                    .rev()
-                    .find(|s| s.contains("Error:"))
-                    .or_else(|| info.lines().last())
-                    .unwrap_or("Worker exited");
-                bail!(
-                    "ACE Step failed. {}",
-                    error.chars().take(400).collect::<String>()
-                );
-            }
-            break;
-        }
-        if let Ok(n) = fs::read_to_string(dir.join("progress"))
-            && !n.trim().is_empty()
-            && n != take
-        {
-            progress(if n.parse::<u32>().is_ok() { format!("Rendering take {n} of {}", r.takes) } else { n.clone() });
-            take = n;
-        }
-        thread::sleep(Duration::from_millis(200));
-    }
+    let runtime_started = Instant::now();
+    run_worker(root, dir, r.takes, cancel, &progress)?;
+    record_timing("Runtime request", runtime_started.elapsed());
     ensure!(!cancel.load(Relaxed), "Generation cancelled");
     progress("Finalizing generated audio".into());
     if r.auto_plan && r.mode == "text2music" {
@@ -198,6 +292,7 @@ pub fn generate(
         r.language = plan["vocal_language"].as_str().unwrap_or("unknown").to_owned();
         r.timesignature = plan["timesignature"].as_str().unwrap_or_default().to_owned();
     }
+    let decode_started = Instant::now();
     let count = r.takes;
     r.takes = 1;
     let mut assets = vec![];
@@ -221,6 +316,8 @@ pub fn generate(
         r.seed += 1;
         assets.push(a);
     }
+    record_timing("Generated audio decode/import", decode_started.elapsed());
+    record_timing("Total generation", started.elapsed());
     Ok(assets)
 }
 

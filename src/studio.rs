@@ -21,6 +21,7 @@ mod artwork;
 mod create;
 mod panels;
 mod preferences;
+mod storage;
 mod roll;
 mod timeline;
 #[derive(Clone, Copy, PartialEq)]
@@ -34,7 +35,8 @@ enum Output {
     Added(Vec<Asset>, f64, bool),
     Library(Vec<Asset>, bool),
     Saved(PathBuf, u64),
-    Opened(Box<Project>, Option<PathBuf>),
+    Opened(Box<Project>, Option<PathBuf>, String),
+    Archived,
     Done(String),
 }
 enum Event {
@@ -69,6 +71,8 @@ pub struct Studio {
     create: create::CreateView,
     p: Project,
     path: Option<PathBuf>,
+    managed_id: String,
+    projects: Vec<storage::Entry>,
     undo: Vec<Project>,
     redo: Vec<Project>,
     dirty: bool,
@@ -76,7 +80,7 @@ pub struct Studio {
     changed: Instant,
     save_due: bool,
     skip_history: bool,
-    recovery: Option<std::thread::JoinHandle<Result<()>>>,
+    recovery: Option<(u64, std::thread::JoinHandle<Result<()>>)>,
     tab: Tab,
     selected: Option<(usize, usize)>,
     track: Option<usize>,
@@ -117,6 +121,7 @@ fn confirm(title: &str, description: &str) -> bool {
 }
 impl Studio {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let started = Instant::now();
         panels::style(&cc.egui_ctx);
         let root = engine::locate();
         let mut s = Self {
@@ -124,6 +129,8 @@ impl Studio {
             create: Default::default(),
             p: Project::default(),
             path: None,
+            managed_id: storage::new_id(),
+            projects: storage::entries(),
             undo: vec![],
             redo: vec![],
             dirty: false,
@@ -170,7 +177,15 @@ impl Studio {
                 s.editor = true;
                 s.import(vec![file])
             }
+        } else if let Some(id) = storage::last() {
+            s.spawn("Restoring project", false, true, move |_, _| {
+                Ok(Output::Opened(Box::new(storage::load(&id)?), None, id))
+            });
+        } else if recovery_file().is_file() {
+            s.load(recovery_file(), true);
         }
+        let elapsed = started.elapsed();
+        std::thread::spawn(move || engine::record_timing("Studio initialization", elapsed));
         s
     }
     fn info(&mut self, msg: impl Into<String>) {
@@ -356,7 +371,10 @@ impl Studio {
         };
         let cpu = self.cpu;
         if !editor {
+            self.p.draft_manual = self.create.manual;
+            self.p.start_turn(p.recipe.request.clone());
             self.create.begin_feedback(p.recipe.request.clone());
+            self.save_due = true;
         }
         self.spawn("Preparing your request", true, false, move |stop, tx| {
             let assets = engine::generate(&root, &p, clip.as_ref(), cpu, &stop, |msg| {
@@ -416,18 +434,49 @@ impl Studio {
             });
         }
     }
+    fn switch_project(&mut self, label: &str, run: impl FnOnce() -> Result<Output> + Send + 'static) {
+        if !self.switch_ok() { return; }
+        let previous = self.p.clone();
+        let previous_id = self.managed_id.clone();
+        let pending = self.recovery.take();
+        let preserve = self.dirty || self.save_due || pending.is_some() || !self.p.assets.is_empty() || !self.p.conversations.is_empty();
+        self.spawn(label, false, true, move |_, _| {
+            if let Some((_, handle)) = pending { let _ = handle.join(); }
+            if preserve { storage::save(&previous_id, &previous)?; }
+            run()
+        });
+    }
     fn load(&mut self, file: PathBuf, recover: bool) {
-        self.spawn("Opening project", false, true, move |_, _| {
-            Ok(Output::Opened(
-                Box::new(Project::load(&file)?),
-                (!recover).then_some(file),
-            ))
-        })
+        self.switch_project("Opening project", move || {
+            let p = Project::load(&file)?;
+            let id = storage::new_id();
+            storage::save(&id, &p)?;
+            Ok(Output::Opened(Box::new(p), (!recover).then_some(file), id))
+        });
+    }
+    fn open_saved(&mut self, id: String) {
+        if id == self.managed_id { return; }
+        self.switch_project("Opening saved project", move || {
+            Ok(Output::Opened(Box::new(storage::load(&id)?), None, id))
+        });
+    }
+    fn new_project(&mut self) {
+        self.switch_project("Creating project", move || {
+            let p = Project::default();
+            let id = storage::new_id();
+            storage::save(&id, &p)?;
+            Ok(Output::Opened(Box::new(p), None, id))
+        });
+    }
+    fn delete_saved(&mut self, id: String) {
+        if !self.switch_ok() || id == self.managed_id { return; }
+        self.spawn("Moving project to Trash", false, false, move |_, _| {
+            storage::archive(&id)?;
+            Ok(Output::Archived)
+        });
     }
     fn switch_ok(&self) -> bool {
-        !self.busy()
-            && self.rec.is_none()
-            && (!self.dirty || confirm("Unsaved edits", "Discard the current changes?"))
+        !self.busy() && self.rec.is_none() && !self.closing
     }
     fn export(&mut self, region: bool, stems: bool) {
         let p = self.p.clone();
@@ -493,7 +542,9 @@ impl Studio {
                     return;
                 }
                 if generated {
-                    self.create.completed = Some((self.p.assets[first].id.clone(), count));
+                    if let Some(turn) = self.p.current_turn_mut() {
+                        turn.takes = (first..first + count).collect();
+                    }
                     self.create.query.clear();
                     self.create.favorites = false;
                     self.create.reveal = true;
@@ -548,11 +599,9 @@ impl Studio {
             Output::Saved(file, rev) => {
                 self.info(format!("Saved {}", file.display()));
                 self.path = Some(file);
-                if self.revision == rev {
-                    self.dirty = false
-                }
+                let _ = rev; // Portable export does not replace the managed autosave.
             }
-            Output::Opened(p, path) => {
+            Output::Opened(p, path, id) => {
                 self.create.reset();
                 self.playback = None;
                 self.preview = None;
@@ -562,13 +611,17 @@ impl Studio {
                 self.track = None;
                 self.undo.clear();
                 self.redo.clear();
-                self.dirty = path.is_none() && *p != Project::default();
+                self.dirty = false;
                 self.p = *p;
+                self.create.manual = self.p.draft_manual;
                 self.path = path;
+                self.managed_id = id;
+                self.projects = storage::entries();
                 self.skip_history = true;
                 self.save_due = false;
                 self.info("Session ready");
             }
+            Output::Archived => { self.projects = storage::entries(); self.info("Project moved to Trash"); }
             Output::Done(text) => self.info(text),
         }
     }
@@ -584,12 +637,14 @@ impl Studio {
         };
         if let Some(p) = from.pop() {
             to.push(std::mem::replace(&mut self.p, p));
+            self.p.restore_chats();
             self.skip_history = true;
             self.selected = None;
             self.track = None;
             self.preview = None;
             self.create.clear_details();
             self.create.clear_feedback();
+            self.create.manual = self.p.draft_manual;
             self.mark_changed()
         }
     }
@@ -632,7 +687,14 @@ impl Studio {
             let compose_generation = job.generating && self.create.waiting_for_song();
             match job.rx.try_recv() {
                 Ok(Event::Progress(msg)) => {
-                    if compose_generation { self.create.progress_feedback(&msg); }
+                    if compose_generation {
+                        self.create.progress_feedback(&msg);
+                        if let Some(turn) = self.p.current_turn_mut() {
+                            if turn.stages.last() != Some(&msg) { turn.stages.push(msg.clone()); }
+                        }
+                        self.skip_history = true;
+                        self.mark_changed();
+                    }
                     self.info(msg);
                 }
                 Ok(Event::Finished(r)) => {
@@ -643,14 +705,24 @@ impl Studio {
                     }
                     if compose_generation {
                         let error = self.error.then(|| self.status.clone());
+                        if let Some(turn) = self.p.current_turn_mut() {
+                            turn.pending = false;
+                            turn.error = error.clone();
+                        }
                         self.create.finish_feedback(error);
+                        self.mark_changed();
                     }
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.job = None;
                     self.fail("Background task stopped");
                     if compose_generation {
+                        if let Some(turn) = self.p.current_turn_mut() {
+                            turn.pending = false;
+                            turn.error = Some(self.status.clone());
+                        }
                         self.create.finish_feedback(Some(self.status.clone()));
+                        self.mark_changed();
                     }
                 }
                 _ => {}
@@ -681,18 +753,30 @@ impl Studio {
             }
             ctx.request_repaint_after(Duration::from_millis(100))
         }
-        if self.recovery.as_ref().is_some_and(|h| h.is_finished())
-            && !matches!(self.recovery.take().unwrap().join(), Ok(Ok(())))
-        {
-            self.fail("Could not save recovery copy");
+        if self.recovery.as_ref().is_some_and(|(_, h)| h.is_finished()) {
+            let (revision, handle) = self.recovery.take().unwrap();
+            match handle.join() {
+                Ok(Ok(())) => {
+                    if self.revision == revision { self.dirty = false; }
+                    self.projects = storage::entries();
+                }
+                _ => {
+                    self.dirty = true;
+                    self.closing = false;
+                    self.fail("Could not autosave project. Use Save as to export a backup or retry.");
+                }
+            }
         }
-        if self.save_due && self.changed.elapsed().as_secs() >= 3 && self.recovery.is_none() {
+        if self.save_due && (self.closing || self.changed.elapsed().as_secs() >= 1) && self.recovery.is_none()
+            && !self.job.as_ref().is_some_and(|job| job.locking)
+        {
             self.save_due = false;
             let p = self.p.clone();
-            self.recovery = Some(std::thread::spawn(move || p.save(&recovery_file())));
+            let id = self.managed_id.clone();
+            self.recovery = Some((self.revision, std::thread::spawn(move || storage::save(&id, &p))));
         }
         if self.save_due || self.recovery.is_some() {
-            ctx.request_repaint_after(Duration::from_secs(1))
+            ctx.request_repaint_after(Duration::from_millis(150));
         }
     }
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -738,29 +822,34 @@ impl Studio {
         }
     }
 }
+impl Drop for Studio {
+    fn drop(&mut self) { engine::shutdown(); }
+}
+
 impl eframe::App for Studio {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        if ctx.input(|i| i.viewport().close_requested()) && !self.closing {
+        if ctx.input(|i| i.viewport().close_requested()) {
             if self.rec.is_some() || self.busy() {
                 self.fail("Stop recording or finish the active task before closing");
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose)
-            } else if self.dirty && !confirm("Unsaved session", "Close without saving?") {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose)
-            } else {
-                self.closing = true
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if self.dirty || self.save_due || self.recovery.is_some() {
+                if !self.closing && self.dirty { self.save_due = true; }
+                self.closing = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
         }
         self.skip_history = false;
         let old = self.p.clone();
         let repeat = self.repeat;
         self.poll(ctx);
-        if !self.job.as_ref().is_some_and(|j| j.locking) {
+        if !self.closing && !self.job.as_ref().is_some_and(|j| j.locking) {
             self.shortcuts(ctx);
             self.layout(ctx);
+            self.p.draft_manual = self.create.manual;
         } else {
             egui::CentralPanel::default().show(ctx, |ui| {
                 ui.spinner();
-                ui.label("Opening session");
+                ui.label(if self.closing { "Saving project…" } else { "Opening session…" });
             });
         }
         if old != self.p {
@@ -807,7 +896,10 @@ impl eframe::App for Studio {
         {
             b.refresh(&self.p, None, self.repeat)
         }
-        if self.busy() || self.rec.is_some() || self.playback.is_some() {
+        if self.closing && !self.dirty && !self.save_due && self.recovery.is_none() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.busy() || self.rec.is_some() || self.playback.is_some() || self.closing {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
