@@ -195,6 +195,19 @@ pub fn configure(path: &Path) -> Result<()> {
     fs::write(home().join("engine.txt"), path.to_string_lossy().as_bytes())?;
     Ok(())
 }
+pub(crate) fn validate_source_duration(mode: &str, duration: f64) -> Result<()> {
+    let maximum = if mode == "cover" { 600. } else { 240. };
+    ensure!((10.0..=maximum).contains(&duration),
+        "Choose source audio between 10 and {} seconds. Longer files are not silently truncated.", maximum);
+    Ok(())
+}
+
+fn validate_remix_result(requested: f64, actual: f64) -> Result<()> {
+    ensure!((actual - requested).abs() <= 0.5,
+        "ACE Step returned {actual:.1} seconds for a {requested:.1} second remix. The source was not fully rendered; check the runtime and its memory limits.");
+    Ok(())
+}
+
 pub fn generate(
     root: &Path,
     p: &Project,
@@ -245,10 +258,7 @@ pub fn generate(
     r.marked = None;
     if r.mode != "text2music" {
         let c = clip.context("Select a clip to use as input")?;
-        ensure!(
-            (10.0..=240.).contains(&c.len),
-            "Select a clip between 10 and 240 seconds"
-        );
+        validate_source_duration(&r.mode, c.len)?;
         duration = c.len;
         if r.mode == "repaint" {
             range = p.region.map(|v| (v - c.start).clamp(0., c.len));
@@ -258,7 +268,7 @@ pub fn generate(
             );
             r.marked = Some(range);
         }
-        progress("Preparing source audio".into());
+        progress(if r.mode == "cover" { format!("Preparing full {:.1} second song for remix", c.len) } else { "Preparing source audio".into() });
         audio::write_wav(&dir.join("source.wav"), audio::source(p, c))?;
     } else if let Some(c) = clip {
         progress("Preparing reference audio".into());
@@ -300,6 +310,9 @@ pub fn generate(
         ensure!(!cancel.load(Relaxed), "Generation cancelled");
         progress(format!("Importing take {} of {count} into Musithera", i + 1));
         let mut a = Asset::decode(&dir.join(format!("{i}.wav")), Some(r.clone()))?;
+        if r.mode == "cover" {
+            validate_remix_result(duration, a.duration())?;
+        }
         if r.mode == "repaint" {
             let c = clip.context("Missing repaint source")?;
             a = splice(p, c, &a, range)?;
@@ -348,6 +361,18 @@ fn splice(p: &Project, c: &Clip, take: &Asset, range: [f64; 2]) -> Result<Asset>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remix_duration_accepts_full_songs_without_silently_truncating() {
+        assert!(validate_source_duration("cover", 300.).is_ok());
+        assert!(validate_source_duration("cover", 600.).is_ok());
+        assert!(validate_source_duration("cover", 600.01).is_err());
+        assert!(validate_source_duration("cover", 9.99).is_err());
+        assert!(validate_source_duration("repaint", 300.).is_err());
+        assert!(validate_source_duration("cover", f64::NAN).is_err());
+        assert!(validate_remix_result(300., 299.9).is_ok());
+        assert!(validate_remix_result(300., 30.).is_err());
+        assert!(validate_remix_result(300., 240.).is_err());
+    }
     #[test]
     fn repaint_only_changes_marked_samples() -> Result<()> {
         let mut p = Project::default();

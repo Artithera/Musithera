@@ -182,8 +182,9 @@ impl Studio {
             if let Some((b, _, name, ..)) = &self.preview {
                 ui.colored_label(ACCENT, format!("Preview · {} · {}", time(b.position()),
                     name.chars().take(28).collect::<String>()));
-                if ui.small_button("Stop preview").clicked() { self.preview = None; }
+                if ui.small_button("Pause preview").clicked() { self.pause_song_preview(); }
             }
+            self.editor_resume_song(ui);
             if let Some(job) = &self.job {
                 ui.spinner();
                 label(ui, &format!("{} s", job.started.elapsed().as_secs()));
@@ -541,8 +542,9 @@ impl Studio {
             if icons::button(ui, Glyph::SkipNext, "Seek to end", vec2(33.,32.), C::TRANSPARENT).clicked() {
                 self.seek(self.p.length()); self.view = (self.cursor - 3.).max(0.);
             }
-            ui.label(RichText::new(time(self.cursor)).monospace().size(16.).color(TEXT));
-            label(ui, &format!("/ {}", time(self.p.length())));
+            let (position, duration) = self.preview.as_ref().map_or((self.cursor, self.p.length()), |(b, end, ..)| (b.position(), *end));
+            ui.label(RichText::new(time(position)).monospace().size(16.).color(TEXT));
+            label(ui, &format!("/ {}", time(duration)));
             ui.separator();
             let recording = self.rec.as_ref().map(|r| r.started.elapsed().as_secs());
             if ui.button(RichText::new(recording.map_or("● Rec".into(), |s| format!("■ {s}s"))).color(CORAL))

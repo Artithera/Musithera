@@ -316,18 +316,27 @@ impl Studio {
         if self.rec.is_some() { return; }
         self.home = false;
         if self.editor == editor { return; }
-        self.playback = None;
-        self.preview = None;
+        // Audio transport is application state, not workspace state.
         self.editor = editor;
         self.create.engine = false;
         self.create.advanced_open = false;
-        self.create.clear_details();
+        self.create.details = None;
         self.grip = None;
         self.note_start = None;
     }
     pub(super) fn attach(&mut self, i: usize) {
         let c = Clip::whole(i, self.p.assets[i].duration());
         self.attach_clip(c);
+    }
+    pub(super) fn attach_for_mode(&mut self, index: usize, mode: &'static str) {
+        let Some(asset) = self.p.assets.get(index) else { return; };
+        if mode != "text2music" && let Err(error) = engine::validate_source_duration(mode, asset.duration()) {
+            self.fail(error.to_string());
+            return;
+        }
+        self.p.draft.mode = mode.into();
+        self.attach(index);
+        self.create.focus = true;
     }
     fn attach_clip(&mut self, mut clip: Clip) {
         let len = clip.len;
@@ -388,11 +397,15 @@ impl Studio {
         }
         self.create.focus = true;
         self.create.scroll_top = true;
-        self.create.settings = matches!(action, "Reuse" | "Remix" | "Repaint");
+        self.create.settings = matches!(action, "Reuse" | "Repaint");
         self.create.manual = self.create.settings;
         self.p.draft_manual = self.create.manual;
         self.create.advanced_open = self.create.manual;
         self.create.songs = false;
+        if action == "Remix" {
+            self.p.draft.prompt.clear();
+            self.p.draft.title.clear();
+        }
         if action == "Refine" {
             self.p.draft.mode = "text2music".into();
             self.p.draft.input = None;
@@ -456,7 +469,7 @@ impl Studio {
         self.navigation_panel(ctx);
         let chat_sidebar = !self.home && !self.create.songs && !self.create.hide_chat_panel
             && ctx.screen_rect().width() >= 1160.;
-        if !chat_sidebar && (!self.home || self.preview.is_some() || self.create.playing.is_some()) {
+        if !chat_sidebar && (!self.home || self.preview.is_some() || self.playback.is_some() || self.create.playing.is_some()) {
             TopBottomPanel::bottom("creation-player")
                 .frame(Card::new().fill(NAV).stroke(Stroke::new(1_f32, BORDER)).inner_margin(Margin::symmetric(12, 9)))
                 .show(ctx, |ui| self.player_ui(ui));
@@ -497,7 +510,6 @@ impl Studio {
                         ui.add_enabled_ui(!self.busy(), |ui| {
                         if ui.selectable_label(!self.create.manual, "AI creation").clicked() {
                             self.create.manual = false;
-                            self.p.draft.mode = "text2music".into();
                         }
                         if ui.selectable_label(self.create.manual, "Manual").clicked() {
                             self.create.manual = true;
@@ -508,7 +520,14 @@ impl Studio {
                         ui.add_enabled_ui(!self.busy(), |ui| self.manual_composer(ui));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.generate_button(ui));
                     } else {
-                        ui.colored_label(DIM, "AI creation chooses the musical parameters for you. Select Manual to control them yourself.");
+                        ui.colored_label(DIM, if self.p.draft.mode == "text2music" {
+                            "AI creation chooses the musical parameters for you. Select Manual to control them yourself."
+                        } else {
+                            "The source audio and your prompt guide the transformation. Select Manual for detailed controls."
+                        });
+                        if self.p.draft.mode != "text2music" && self.p.draft.input.is_some() {
+                            ui.add_enabled_ui(!self.busy(), |ui| self.source_ui(ui, true));
+                        }
                     }
                 });
             self.create.advanced_open = open && (was_busy || !self.busy());
@@ -884,26 +903,38 @@ impl Studio {
         Card::new().fill(SURFACE).stroke(Stroke::new(1_f32, BORDER)).corner_radius(9)
             .inner_margin(13).show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                if self.p.draft.input.is_some() {
+                    ui.add_enabled_ui(!busy, |ui| self.source_ui(ui, false));
+                    ui.add_space(6.);
+                }
                 let submit = if self.create.waiting_for_song() {
                     ui.colored_label(DIM, "Creating your song…");
                     false
                 } else {
-                    ScrollArea::vertical().id_salt("prompt-editor-scroll").max_height(150.)
-                        .auto_shrink([false, true]).show(ui, |ui| {
-                        let response = ui.add_enabled(!busy, TextEdit::multiline(&mut self.p.draft.prompt)
-                            .id_salt("conversation-prompt").desired_width(f32::INFINITY).desired_rows(2)
-                            .font(FontId::proportional(16.)).char_limit(4000).margin(6).frame(false)
-                            .hint_text(if follow_up { "Describe your song or ask for a refinement…" } else { "Describe the music you want to make…" }));
-                        if std::mem::take(&mut self.create.focus) { response.request_focus(); }
-                        response.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter))
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(!busy, |ui| self.audio_picker(ui));
+                        let hint = match self.p.draft.mode.as_str() {
+                            "cover" => "Describe how to remix the entire song…",
+                            "repaint" => "Describe the change to the passage…",
+                            _ if follow_up => "Describe your song or ask for a refinement…",
+                            _ => "Describe the music you want to make…",
+                        };
+                        let width = ui.available_width();
+                        ui.allocate_ui_with_layout(vec2(width, 42.), Layout::top_down(Align::Min), |ui| {
+                            ScrollArea::vertical().id_salt("prompt-editor-scroll").max_height(150.)
+                                .auto_shrink([false, true]).show(ui, |ui| {
+                                let response = ui.add_enabled(!busy, TextEdit::multiline(&mut self.p.draft.prompt)
+                                    .id_salt("conversation-prompt").desired_width(f32::INFINITY).desired_rows(2)
+                                    .font(FontId::proportional(16.)).char_limit(4000).margin(6).frame(false).hint_text(hint));
+                                if std::mem::take(&mut self.create.focus) { response.request_focus(); }
+                                response.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter))
+                            }).inner
+                        }).inner
                     }).inner
                 };
-                if self.p.draft.input.is_some() {
-                    ui.add_enabled_ui(!busy, |ui| self.source_ui(ui));
-                }
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(!busy, |ui| {
-                        self.audio_picker(ui);
+                        if self.p.draft.mode != "text2music" { label(ui, mode_name(&self.p.draft.mode)); }
                         if ui.small_button("Settings").on_hover_text("Advanced generation controls").clicked() {
                             self.create.advanced_open = true;
                         }
@@ -917,7 +948,7 @@ impl Studio {
             });
         if !self.ready {
             ui.colored_label(DIM, "Set up the local engine to begin.");
-        } else if !self.create.manual && !self.root.join("checkpoints/acestep-5Hz-lm-0.6B/config.json").is_file() {
+        } else if self.p.draft.mode == "text2music" && !self.create.manual && !self.root.join("checkpoints/acestep-5Hz-lm-0.6B/config.json").is_file() {
             ui.colored_label(CORAL, "AI creation requires the local ACE Step 0.6B language model. Manual mode is available in Settings.");
         }
     }
@@ -1011,7 +1042,7 @@ impl Studio {
         ui.separator();
         label(ui, "AUDIO INPUT");
         if r.input.is_some() {
-            self.source_ui(ui);
+            self.source_ui(ui, true);
         } else if r.mode != "text2music" {
             ui.colored_label(CORAL, "Choose a source audio file.");
         }
@@ -1037,145 +1068,164 @@ impl Studio {
         }
     }
     fn audio_picker(&mut self, ui: &mut Ui) {
-        let title = if self.p.draft.input.is_some() {
-            "Change audio"
-        } else if self.p.draft.mode == "text2music" {
-            "+ Reference audio"
-        } else {
-            "+ Source audio"
-        };
-        ui.menu_button(title, |ui| {
-            ui.set_min_width(238.);
-            if ui
-                .add_enabled(!self.busy(), Button::new("Import from computer…"))
-                .clicked()
-            {
-                ui.close_menu();
-                self.pick_audio()
-            }
-            if let Some(c) = self.clip().cloned()
-                && ui.button("Use selected editor clip").clicked()
-            {
-                let range = self.p.region.map(|x| (x - c.start).clamp(0., c.len));
-                self.attach_clip(c);
-                if range[1] - range[0] >= 0.5 {
-                    self.p.draft.marked = Some(range)
+        // The fixed-size trigger and both menu stages share a single anchor.
+        let id = ui.id().with("audio-attachment-menu");
+        let button = icons::button(ui, Glyph::Plus, "Attach audio", vec2(36.,36.), ELEVATED);
+        let ctx = ui.ctx().clone();
+        let mut stage = ctx.data(|data| data.get_temp::<u8>(id)).unwrap_or(0);
+        if !ui.is_enabled() || self.busy() || self.rec.is_some() { stage = 0; }
+        else if button.clicked() { stage = if stage == 0 { 1 } else { 0 }; }
+        if stage != 0 {
+            let above = button.rect.top() - 8.;
+            let room_above = above - ctx.screen_rect().top();
+            let upward = room_above >= 145.;
+            let height = if upward { room_above.min(350.) } else {
+                (ctx.screen_rect().bottom() - button.rect.bottom() - 12.).clamp(100.,350.)
+            };
+            let mut close = false;
+            let popup = Area::new(id.with("tray")).order(Order::Foreground)
+                .pivot(if upward { Align2::LEFT_BOTTOM } else { Align2::LEFT_TOP })
+                .fixed_pos(if upward { pos2(button.rect.left(), above) } else { button.rect.left_bottom() + vec2(0., 8.) })
+                .show(&ctx, |ui| {
+                    Card::popup(ui.style()).fill(SURFACE).stroke(Stroke::new(1_f32, BORDER))
+                        .corner_radius(8).inner_margin(9).show(ui, |ui| {
+                            ui.set_width(250.);
+                            if stage == 1 {
+                                for (index, title) in [(2, "Remix"), (3, "Style reference"), (4, "Repaint")] {
+                                    if ui.add_sized([250.,34.], Button::new(title)).clicked() { stage = index; }
+                                }
+                            } else {
+                                let mode = match stage { 2 => "cover", 4 => "repaint", _ => "text2music" };
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("‹").on_hover_text("Back").clicked() { stage = 1; }
+                                    ui.label(RichText::new(if mode == "text2music" { "Style reference" } else { mode_name(mode) }).strong());
+                                });
+                                if ui.add_sized([250.,36.], Button::new("Import from computer…")).clicked() {
+                                    close = true;
+                                    if let Some(path) = FileDialog::new().add_filter("Audio",
+                                        &["wav", "mp3", "ogg", "flac", "m4a", "aac", "aiff"]).pick_file()
+                                    { self.import_attachment(path, mode); }
+                                }
+                                if let Some(c) = self.clip().cloned()
+                                    && ui.button(if mode == "cover" { "Use entire selected clip’s song" } else { "Use selected editor clip" }).clicked()
+                                {
+                                    if mode == "cover" { self.attach_for_mode(c.asset, mode); }
+                                    else if mode == "text2music" || engine::validate_source_duration(mode, c.len).is_ok() {
+                                        let range = self.p.region.map(|x| (x - c.start).clamp(0., c.len));
+                                        self.p.draft.mode = mode.into();
+                                        self.attach_clip(c);
+                                        if range[1] - range[0] >= 0.5 { self.p.draft.marked = Some(range); }
+                                    } else { self.fail("Choose a 10–240 second repaint source"); }
+                                    close = true;
+                                }
+                                if !self.p.assets.is_empty() {
+                                    ui.separator();
+                                    label(ui, "Session audio");
+                                    ScrollArea::vertical().max_height((height - 135.).max(45.)).show(ui, |ui| {
+                                        for i in (0..self.p.assets.len()).rev() {
+                                            let a = &self.p.assets[i];
+                                            if ui.add_sized([ui.available_width(),30.], Button::new(format!("{} · {}", short(&a.name, 24), &time(a.duration())[..5])).truncate()).clicked() {
+                                                self.attach_for_mode(i, mode);
+                                                close = true;
+                                                break;
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                        });
+                });
+            if close || ctx.input(|i| i.key_pressed(Key::Escape))
+                || (!button.clicked() && popup.response.clicked_elsewhere())
+            { stage = 0; }
+        }
+        ctx.data_mut(|data| data.insert_temp(id, stage));
+    }
+    fn source_ui(&mut self, ui: &mut Ui, advanced: bool) {
+        if self.p.draft.input.is_none() { return; }
+        let Ok(Some(clip)) = resolve_compose_input(&self.p, &self.p.draft) else {
+            ui.horizontal(|ui| {
+                ui.colored_label(CORAL, "Source unavailable");
+                if ui.button("Remove").clicked() {
+                    self.p.draft.input = None;
+                    self.p.draft.marked = None;
+                    self.p.draft.mode = "text2music".into();
                 }
-                ui.close_menu()
-            }
-            if !self.p.assets.is_empty() {
-                ui.separator();
-                label(ui, "Session audio");
-                ScrollArea::vertical().max_height(205.).show(ui, |ui| {
-                    for i in (0..self.p.assets.len()).rev() {
-                        let a = &self.p.assets[i];
-                        if ui
-                            .button(format!("{}    {:.1} s", short(&a.name, 38), a.duration()))
-                            .clicked()
-                        {
-                            self.attach(i);
-                            ui.close_menu()
+            });
+            return;
+        };
+        let mode = self.p.draft.mode.clone();
+        let reference = mode == "text2music";
+        let asset = &self.p.assets[clip.asset];
+        let whole = clip.offset == 0. && (clip.len - asset.duration()).abs() < 0.001 && clip.rate == 1.
+            && !clip.reverse && clip.pitch == 0. && clip.gain == 0. && clip.fade_in == 0. && clip.fade_out == 0.;
+        let name = asset.name.clone();
+        let mut removed = false;
+        Card::new().fill(WELL).inner_margin(9).corner_radius(8).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                label(ui, if reference { "STYLE REFERENCE" } else if mode == "cover" { "REMIX · FULL SONG" } else { "REPAINT" });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.small_button("×").on_hover_text("Remove audio attachment").clicked() { removed = true; }
+                });
+            });
+            if whole {
+                let a = &self.p.assets[clip.asset];
+                let summary = music::Summary::from_asset(a);
+                let texture = self.song_texture(&a.id);
+                let selected = self.create.playing == Some(clip.asset);
+                let live = self.preview.as_ref().filter(|(_, _, _, id)| *id == a.id);
+                let playing = selected && live.is_some();
+                let position = if playing { live.map_or(0., |(b, ..)| b.position()) }
+                    else if selected { self.create.position } else { 0. };
+                let fraction = (position / clip.len.max(0.001)).clamp(0.,1.) as f32;
+                ui.push_id("attached-audio", |ui| {
+                    match music::card(ui, &summary, texture, playing, selected, fraction,
+                        &[(Action::Forget, "Remove attachment", true)], false) {
+                        Some(Action::Play) => self.toggle_take(clip.asset),
+                        Some(Action::Seek(fraction)) => self.seek_take(clip.asset, fraction),
+                        Some(Action::Forget) => removed = true,
+                        _ => {}
+                    }
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(short(&name, 35));
+                    label(ui, &format!("{:.1} s · Edited clip", clip.len));
+                    if ui.small_button("Listen").clicked() {
+                        match Asset::from_frames(name, audio::source(&self.p, &clip).collect(), None) {
+                            Ok(a) => self.audition(a),
+                            Err(e) => self.fail(e.to_string()),
                         }
                     }
                 });
             }
-        })
-        .response
-        .on_hover_text("Use a take, an editor clip or a local audio file");
-    }
-    fn source_ui(&mut self, ui: &mut Ui) {
-        let Some(input) = &self.p.draft.input else {
-            return;
-        };
-        let Ok(c) = input.resolve(&self.p.assets) else {
-            ui.horizontal(|ui| {
-                ui.colored_label(CORAL, "Source unavailable");
-                if ui.button("Remove").clicked() {
-                    self.p.draft.input = None
-                }
-            });
-            return;
-        };
-        let reference = self.p.draft.mode == "text2music";
-        let name = self.p.assets[c.asset].name.clone();
-        Card::new()
-            .fill(WELL)
-            .inner_margin(10)
-            .corner_radius(10)
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.horizontal_wrapped(|ui| {
-                    label(
-                        ui,
-                        if reference {
-                            "Style reference"
-                        } else {
-                            "Source"
-                        },
-                    );
-                    ui.label(short(&name, 25));
-                    label(ui, &format!("{:.1} s", c.len));
-                });
-                ui.horizontal_wrapped(|ui| {
-                        if ui.small_button("Remove").clicked() {
-                            self.p.draft.input = None;
-                            self.p.draft.marked = None
-                        }
-                        if ui.small_button("Listen").clicked() {
-                            let p = self.p.clone();
-                            let mut clip = c.clone();
-                            if reference {
-                                clip.trim(0., clip.len.min(30.))
-                            }
-                            match Asset::from_frames(name, audio::source(&p, &clip).collect(), None)
-                            {
-                                Ok(a) => self.audition(a),
-                                Err(e) => self.fail(e.to_string()),
-                            }
-                        }
-                });
-                if reference {
-                    label(
-                        ui,
-                        "The first 30 seconds guide the style. The prompt sets the new track.",
-                    );
-                } else if !(10.0..=240.).contains(&c.len) {
-                    ui.colored_label(
-                        CORAL,
-                        "Choose 10 to 240 seconds. Trim longer audio in the editor.",
-                    );
-                } else {
-                    let r = &mut self.p.draft;
+            if reference {
+                ui.add(Label::new(RichText::new("Create a new song inspired by the reference’s musical style. Style conditioning uses up to 30 seconds; choose Remix to transform the entire song.").size(12.).color(DIM)).wrap());
+            } else if let Err(error) = engine::validate_source_duration(&mode, clip.len) {
+                ui.add(Label::new(RichText::new(error.to_string()).color(CORAL)).wrap());
+            } else if mode == "cover" {
+                ui.add(Label::new(RichText::new("Transform the entire song using your prompt. Describe what you want to change or preserve.").size(12.).color(DIM)).wrap());
+            }
+            if !reference && (advanced || mode == "repaint") && engine::validate_source_duration(&mode, clip.len).is_ok() {
+                let r = &mut self.p.draft;
+                ui.add(Slider::new(&mut r.strength, 0.0..=1.).text(if mode == "cover" { "Similarity" } else { "Preservation" }));
+                if mode == "repaint" {
+                    let [a, b] = r.marked.get_or_insert([0., 10.]);
+                    *a = a.clamp(0., clip.len - 0.5);
+                    *b = b.clamp(*a + 0.5, clip.len);
                     ui.horizontal_wrapped(|ui| {
-                        ui.add(
-                            Slider::new(&mut r.strength, 0.0..=1.).text(if r.mode == "cover" {
-                                "Similarity"
-                            } else {
-                                "Preservation"
-                            }),
-                        );
-                        if r.mode == "repaint" {
-                            let [a, b] = r.marked.get_or_insert([0., 10.]);
-                            *a = a.clamp(0., c.len - 0.5);
-                            *b = b.clamp(*a + 0.5, c.len);
-                            ui.add(
-                                DragValue::new(a)
-                                    .range(0.0..=*b - 0.5)
-                                    .speed(0.1)
-                                    .prefix("In  ")
-                                    .suffix(" s"),
-                            );
-                            ui.add(
-                                DragValue::new(b)
-                                    .range(*a + 0.5..=c.len)
-                                    .speed(0.1)
-                                    .prefix("Out  ")
-                                    .suffix(" s"),
-                            );
-                        }
+                        ui.add(DragValue::new(a).range(0.0..=*b - 0.5).speed(0.1).prefix("In  ").suffix(" s"));
+                        ui.add(DragValue::new(b).range(*a + 0.5..=clip.len).speed(0.1).prefix("Out  ").suffix(" s"));
                     });
                 }
-            });
+            }
+        });
+        if removed {
+            self.p.draft.input = None;
+            self.p.draft.marked = None;
+            self.p.draft.mode = "text2music".into();
+        }
     }
     fn history_ui(&mut self, ui: &mut Ui, count: usize) {
         if count == 0 {
@@ -1383,9 +1433,25 @@ impl Studio {
             self.play_take(i, 0.);
         }
     }
+    pub(super) fn editor_resume_song(&mut self, ui: &mut Ui) {
+        if self.preview.is_none() && self.playback.is_none() && self.rec.is_none()
+            && let Some(i) = self.create.playing.filter(|&i| self.p.assets.get(i).is_some())
+        {
+            let name = short(&self.p.assets[i].name, 28);
+            if ui.small_button(if self.create.position > 0. { format!("Resume · {name}") } else { format!("Play song · {name}") }).clicked() {
+                self.toggle_take(i);
+            }
+        }
+    }
+    pub(super) fn pause_song_preview(&mut self) {
+        if let Some((b, _, _, id)) = self.preview.take()
+            && self.create.playing.and_then(|i| self.p.assets.get(i)).is_some_and(|a| a.id == id)
+        { self.create.position = b.position(); }
+    }
     pub(super) fn toggle_creation_player(&mut self) {
+        if self.preview.is_some() { self.pause_song_preview(); return; }
         if let Some(i) = self.create.playing.or(self.create.details)
-            .filter(|&i| self.p.assets.get(i).is_some_and(|a| a.recipe.is_some()))
+            .filter(|&i| self.p.assets.get(i).is_some())
         {
             self.toggle_take(i);
         } else if let Some(i) = self.p.assets.iter().rposition(|a| a.recipe.is_some()) {
@@ -1396,12 +1462,21 @@ impl Studio {
         self.shared_player(ui, false);
     }
     fn shared_player(&mut self, ui: &mut Ui, compact: bool) {
+        if let Some(b) = &self.playback {
+            let position = b.position();
+            ui.horizontal_wrapped(|ui| {
+                label(ui, &format!("Editor mix · {} / {}", time(position), time(self.p.length())));
+                if ui.button("Pause mix").clicked() { self.toggle(); }
+                self.volume_ui(ui);
+            });
+            return;
+        }
         if let Some((b, _, name, id)) = &self.preview
             && !self.create.playing.and_then(|i| self.p.assets.get(i)).is_some_and(|a| &a.id == id)
         {
             let description = format!("Source preview · {} · {}", short(name, 35), time(b.position()));
             ui.add(Label::new(description).wrap());
-            if ui.button("Stop preview").clicked() { self.preview = None; }
+            if ui.button("Stop preview").clicked() { self.pause_song_preview(); }
             self.volume_ui(ui);
             return;
         }

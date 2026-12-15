@@ -75,9 +75,9 @@ Musithera uses one charcoal and violet design system across Home, Chat, Songs, E
 3. Preview generated audio, open **Songs** to browse your library, or choose **Refine** to continue a song's musical direction. Use **New session** to clear the creation draft without deleting existing audio.
 4. Use **Settings → Manual** to control generation mode, instrumental/vocal settings, reference audio, duration, tempo, key, takes, seed, steps and shift directly.
 
-AI creation uses a local language model to plan the musical description, lyrics, tempo, key and duration. Generation parameters guide the model but do not guarantee exact musical results. The application supports 10–240 seconds per generated take and one to four takes per request.
+AI creation uses a local language model to plan the musical description, lyrics, tempo, key and duration. Generation parameters guide the model but do not guarantee exact musical results. New tracks support 10–240 seconds and one to four takes per request. Use the square **+** beside the prompt, select **Remix**, then **Import from computer** or choose a song from session audio. Remix passes the complete source song to ACE Step cover mode, matches its duration and bypasses text-only planning. Sources of 10–600 seconds are accepted; actual runtime and hardware limits may be lower, and unexpectedly shortened results are rejected. Style reference is separate and uses the first 30 seconds for style conditioning; repaint remains a selected-range operation.
 
-Playback monitor volume is shared across workspaces, remembered in `%LOCALAPPDATA%\Musithera\volume.txt`, and independent of mixing and export gain.
+Playback continues when switching Home, Chat, Songs and Editor within a project. Opening a different project stops the current transport. Playback monitor volume is shared across workspaces, remembered in `%LOCALAPPDATA%\Musithera\volume.txt`, and independent of mixing and export gain.
 
 ## Editing audio
 
@@ -86,7 +86,7 @@ Import or drop audio files, or use **Rec** to record the Windows default input. 
 - **Arrangement:** Seek, select regions, loop, move clips between tracks, trim, change source offset, adjust gain and fades, reverse, change playback speed and pitch. Hold Alt to bypass beat snapping.
 - **Mixer:** Mute, solo, adjust channel level, pan, bass, treble, compression and echo. Watch master levels to avoid clipping.
 - **Piano roll:** Enter notes, adjust length and octave, preview the sketch, export standard format 0 MIDI, or render it to the timeline.
-- **Remix and repaint:** Use an audio source between 10 and 240 seconds. Repaint reconstructs a marked passage of at least half a second while retaining the source outside it. Editor alternatives are added muted for comparison.
+- **Remix and repaint:** Remix accepts source audio between 10 and 600 seconds (subject to runtime memory limits); repaint accepts sources between 10 and 240 seconds. Repaint reconstructs a marked passage of at least half a second while retaining the source outside it. Editor alternatives are added muted for comparison.
 - **Processing:** Repair isolated clicks, remove DC offset, normalize a copy, or split stereo into center and side signals. Center/side processing is not instrument or vocal stem separation.
 - **Export:** Render the mix, marked range or individual tracks to stereo 24-bit WAV at 48 kHz. Track exports include channel settings but bypass mute, solo and master gain.
 

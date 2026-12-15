@@ -38,6 +38,7 @@ enum Tab {
 enum Output {
     Added(Vec<Asset>, f64, bool),
     Library(Vec<Asset>, bool),
+    Attached(Asset, &'static str),
     Saved(PathBuf, u64),
     Opened(Box<Project>, Option<PathBuf>, String, Option<Destination>),
     Archived,
@@ -118,6 +119,21 @@ pub struct Studio {
     note_start: Option<(u16, u8)>,
     closing: bool,
 }
+fn compose_recipe(draft: &Recipe, manual: bool) -> Recipe {
+    let mut recipe = draft.clone();
+    recipe.auto_plan = !manual && recipe.mode == "text2music";
+    recipe.request = recipe.prompt.clone();
+    recipe
+}
+
+fn resolve_compose_input(p: &Project, recipe: &Recipe) -> Result<Option<Clip>> {
+    let Some(input) = recipe.input.as_ref() else { return Ok(None); };
+    let clip = input.resolve(&p.assets)?;
+    Ok(Some(if recipe.mode == "cover" {
+        Clip::whole(clip.asset, p.assets[clip.asset].duration())
+    } else { clip }))
+}
+
 fn recovery_file() -> PathBuf {
     engine::home().join("Recovery.muse")
 }
@@ -225,9 +241,11 @@ impl Studio {
         }
     }
     fn toggle(&mut self) {
-        if self.preview.take().is_some() || self.playback.take().is_some() {
+        if self.preview.is_some() {
+            self.pause_song_preview();
             return;
         }
+        if self.playback.take().is_some() { return; }
         if self.repeat {
             if self.cursor < self.p.region[0] || self.cursor >= self.p.region[1] {
                 self.cursor = self.p.region[0]
@@ -342,10 +360,7 @@ impl Studio {
                 self.clip().cloned()
             }
         } else {
-            p.recipe = p.draft.clone();
-            if !self.create.manual { p.recipe.mode = "text2music".into(); }
-            p.recipe.auto_plan = !self.create.manual;
-            p.recipe.request = p.recipe.prompt.clone();
+            p.recipe = compose_recipe(&p.draft, self.create.manual);
             if p.recipe.auto_plan && !p.recipe.prompt.trim().is_empty() {
                 if let Some(parent) = p.recipe.parent.as_ref().and_then(|id| p.assets.iter().find(|a| &a.id == id))
                     && let Some(previous) = &parent.recipe
@@ -356,13 +371,7 @@ impl Studio {
                 }
             }
             p.region = p.recipe.marked.unwrap_or([0., 10.]);
-            match p
-                .recipe
-                .input
-                .as_ref()
-                .map(|input| input.resolve(&p.assets))
-                .transpose()
-            {
+            match resolve_compose_input(&p, &p.recipe) {
                 Ok(c) => c,
                 Err(e) => {
                     self.fail(e.to_string());
@@ -418,6 +427,13 @@ impl Studio {
             } else {
                 Output::Library(assets, false)
             })
+        });
+    }
+    fn import_attachment(&mut self, path: PathBuf, mode: &'static str) {
+        self.spawn("Importing source audio", false, false, move |_, _| {
+            let asset = Asset::decode(&path, None)?;
+            if mode != "text2music" { engine::validate_source_duration(mode, asset.duration())?; }
+            Ok(Output::Attached(asset, mode))
         });
     }
     fn pick_audio(&mut self) {
@@ -590,6 +606,17 @@ impl Studio {
                     });
                 }
             }
+            Output::Attached(asset, mode) => {
+                let total = self.p.assets.iter().map(|a| a.sound.data.len()).sum::<usize>();
+                if total.saturating_add(asset.sound.data.len()) > MAX_FRAMES * 2 {
+                    self.fail("Session media limit reached. Remove unused media first.");
+                    return;
+                }
+                let index = self.p.assets.len();
+                self.p.assets.push(asset);
+                self.attach_for_mode(index, mode);
+                self.info(if mode == "cover" { "Full song attached for remix" } else { "Audio attached to the draft" });
+            }
             Output::Added(assets, at, takes) => {
                 let first = self.p.tracks.len();
                 let n = assets.len();
@@ -752,9 +779,7 @@ impl Studio {
             self.meter = b.peak().max(self.meter * 0.87);
             if b.position() >= *end - 0.00001 {
                 self.preview = None;
-                if !self.editor {
-                    self.create.preview_finished();
-                }
+                self.create.preview_finished();
             }
             ctx.request_repaint_after(Duration::from_millis(25));
         } else if let Some(b) = &self.playback {
@@ -831,6 +856,7 @@ impl Studio {
                 (true, Key::Z) => self.history(shift),
                 (true, Key::Y) => self.history(true),
                 (false, Key::Space) if self.editor => self.toggle(),
+                (false, Key::Space) if self.playback.is_some() => self.toggle(),
                 (false, Key::Space) => self.toggle_creation_player(),
                 (false, Key::Home) if self.editor => {
                     self.seek(0.);
@@ -922,5 +948,40 @@ impl eframe::App for Studio {
         if self.busy() || self.rec.is_some() || self.playback.is_some() || self.preview.is_some() || self.closing {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+    }
+}
+
+#[cfg(test)]
+mod composer_remix_tests {
+    use super::*;
+
+    #[test]
+    fn automatic_composition_preserves_explicit_source_modes() {
+        for mode in ["cover", "repaint", "text2music"] {
+            let draft = Recipe { mode: mode.into(), prompt: "Change the instrumentation".into(), ..Default::default() };
+            let automatic = compose_recipe(&draft, false);
+            assert_eq!(automatic.mode, mode);
+            assert_eq!(automatic.request, draft.prompt);
+            assert_eq!(automatic.auto_plan, mode == "text2music");
+            assert!(!compose_recipe(&draft, true).auto_plan);
+        }
+    }
+
+    #[test]
+    fn remix_expands_legacy_trimmed_attachment_to_entire_asset() -> Result<()> {
+        let mut p = Project::default();
+        let asset = Asset::from_frames("Source".into(), vec![[0.1; 2]; frames(12.)], None)?;
+        let id = asset.id.clone();
+        p.assets.push(asset);
+        let mut clip = Clip::whole(0, 12.);
+        clip.trim(2., 6.);
+        let mut recipe = Recipe { mode: "cover".into(), input: Some(Box::new(AudioInput { id, clip })), ..Default::default() };
+        let full = resolve_compose_input(&p, &recipe)?.unwrap();
+        assert_eq!(full.offset, 0.);
+        assert_eq!(full.len, 12.);
+        assert_eq!(full.rate, 1.);
+        recipe.mode = "repaint".into();
+        assert!(resolve_compose_input(&p, &recipe)?.unwrap().len < 12.);
+        Ok(())
     }
 }
