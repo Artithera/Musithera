@@ -268,7 +268,7 @@ impl Studio {
                     .desired_rows(5)
                     .hint_text("[Verse]\nEnter lyrics…")
                     .margin(8)
-                    .char_limit(12000),
+                    .char_limit(4096),
             );
             ui.horizontal(|ui| {
                 label(ui, "Language code");
@@ -294,7 +294,10 @@ impl Studio {
                     ui.end_row();
                 }
                 label(ui, "Tempo");
-                ui.add(DragValue::new(&mut r.bpm).range(30..=300).suffix(" BPM"));
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut r.auto_bpm, "Auto");
+                    ui.add_enabled(!r.auto_bpm, DragValue::new(&mut r.bpm).range(30..=300).suffix(" BPM"));
+                });
                 ui.end_row();
                 label(ui, "Key");
                 ui.add(
@@ -315,10 +318,11 @@ impl Studio {
         ui.separator();
         ui.collapsing("Advanced controls", |ui| {
             ui.checkbox(&mut r.random, "Random seed");
+            let max_seed = 2147483647_u32.saturating_sub(r.takes.saturating_sub(1));
             ui.add_enabled(
                 !r.random,
                 DragValue::new(&mut r.seed)
-                    .range(0..=2147483640)
+                    .range(0..=max_seed)
                     .prefix("Seed  "),
             );
             ui.add(Slider::new(&mut r.steps, 1..=20).text("Steps"));

@@ -230,11 +230,16 @@ pub fn generate(
         "Unsupported task"
     );
     ensure!(!r.prompt.trim().is_empty(), "Describe the sound first");
+    if !r.auto_plan {
+        ensure!(r.prompt.trim().chars().count() <= 512,
+            "Manual music captions are limited to 512 characters. Shorten the caption or use AI creation.");
+        ensure!(r.instrumental || r.lyrics.trim().chars().count() <= 4096, "Lyrics exceed the 4096 character limit");
+    }
     ensure!(
         (1..=4).contains(&r.takes)
             && (1..=20).contains(&r.steps)
             && (10..=240).contains(&r.duration)
-            && r.seed <= 2147483640
+            && r.seed <= 2147483647_u32.saturating_sub(r.takes.saturating_sub(1))
             && (0.0..=1.).contains(&r.strength)
             && (0.5..=5.).contains(&r.shift),
         "Invalid generation controls"
@@ -277,13 +282,19 @@ pub fn generate(
             audio::source(p, c).take(frames(30.)),
         )?;
     }
+    let source_recipe = clip.and_then(|c| p.assets.get(c.asset)).and_then(|a| a.recipe.as_ref());
     let payload = serde_json::json!({
-        "task_type":r.mode,"caption":r.prompt,"instrumental":r.instrumental,"bpm":r.bpm,
+        "task_type":r.mode,"caption":r.prompt,"instrumental":r.instrumental,
+        "bpm":if r.auto_bpm { None } else { Some(r.bpm) },
         "lyrics":if r.instrumental {"[Instrumental]"}else{&r.lyrics},
         "vocal_language":r.language,"keyscale":r.key,"duration":duration,"seed":r.seed,
         "inference_steps":r.steps,"shift":r.shift,"audio_cover_strength":r.strength,
         "repainting_start":range[0],"repainting_end":range[1],"repaint_strength":r.strength,
-        "takes":r.takes,"cpu":cpu,"auto_plan":r.auto_plan,"user_query":r.request,"timesignature":r.timesignature
+        "takes":r.takes,"cpu":cpu,"auto_plan":r.auto_plan,"user_query":r.request,"timesignature":r.timesignature,
+        "source_metadata":source_recipe.map(|s| serde_json::json!({
+            "caption":s.style_caption(), "instrumental":s.instrumental,
+            "lyrics":s.lyrics, "language":s.language
+        }))
     });
     fs::write(dir.join("request.json"), serde_json::to_vec(&payload)?)?;
     let runtime_started = Instant::now();
@@ -291,17 +302,22 @@ pub fn generate(
     record_timing("Runtime request", runtime_started.elapsed());
     ensure!(!cancel.load(Relaxed), "Generation cancelled");
     progress("Finalizing generated audio".into());
-    if r.auto_plan && r.mode == "text2music" {
-        let plan: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("plan.json"))?)?;
-        r.prompt = plan["caption"].as_str().context("Missing planned caption")?.to_owned();
-        r.lyrics = plan["lyrics"].as_str().unwrap_or_default().to_owned();
-        r.instrumental = plan["instrumental"].as_bool().unwrap_or(true);
-        r.bpm = plan["bpm"].as_u64().unwrap_or(120).clamp(30, 300) as u32;
-        r.duration = plan["duration"].as_f64().unwrap_or(30.).clamp(10., 240.).round() as u32;
-        r.key = plan["keyscale"].as_str().unwrap_or_default().to_owned();
-        r.language = plan["vocal_language"].as_str().unwrap_or("unknown").to_owned();
-        r.timesignature = plan["timesignature"].as_str().unwrap_or_default().to_owned();
-    }
+    // Every request publishes the exact validated conditioning passed to ACE Step.
+    let plan: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("plan.json"))?)?;
+    r.prompt = plan["caption"].as_str().context("Missing final caption")?.to_owned();
+    r.lyrics = plan["lyrics"].as_str().context("Missing final lyrics")?.to_owned();
+    r.instrumental = plan["instrumental"].as_bool().context("Missing vocal conditioning")?;
+    let bpm = plan["bpm"].as_u64().filter(|&v| (30..=300).contains(&v)).map(|v| v as u32);
+    r.auto_bpm = bpm.is_none();
+    if let Some(bpm) = bpm { r.bpm = bpm; }
+    let target_duration = plan["duration"].as_f64().filter(|v| (10.0..=600.).contains(v))
+        .context("Invalid final duration")?;
+    if r.mode == "text2music" { r.duration = target_duration.round().clamp(10., 240.) as u32; }
+    r.key = plan["keyscale"].as_str().unwrap_or_default().to_owned();
+    r.language = plan["vocal_language"].as_str().unwrap_or("unknown").to_owned();
+    r.timesignature = plan["timesignature"].as_str().unwrap_or_default().to_owned();
+    let caption_origin = plan["caption_origin"].as_str().context("Missing caption origin")?.to_owned();
+    let device = plan["device"].as_str().context("Missing inference device")?.to_owned();
     let decode_started = Instant::now();
     let count = r.takes;
     r.takes = 1;
@@ -310,6 +326,8 @@ pub fn generate(
         ensure!(!cancel.load(Relaxed), "Generation cancelled");
         progress(format!("Importing take {} of {count} into Musithera", i + 1));
         let mut a = Asset::decode(&dir.join(format!("{i}.wav")), Some(r.clone()))?;
+        ensure!(a.sound.peaks.iter().any(|&v| v > 0.0001),
+            "ACE Step returned silent or near-silent audio for take {}", i + 1);
         if r.mode == "cover" {
             validate_remix_result(duration, a.duration())?;
         }
@@ -317,16 +335,20 @@ pub fn generate(
             let c = clip.context("Missing repaint source")?;
             a = splice(p, c, &a, range)?;
         }
-        let title = if r.title.trim().is_empty() { &r.prompt } else { &r.title };
-        let title: String = title.lines().next().unwrap_or_default().trim().chars().take(80).collect();
-        a.name = if r.title.trim().is_empty() {
-            format!("{title}  ·  {}", r.seed)
-        } else if count > 1 {
-            format!("{title} (v{})", i + 1)
-        } else {
-            title
-        };
-        r.seed += 1;
+        let take: serde_json::Value = serde_json::from_slice(&fs::read(dir.join(format!("{i}.json")))?)
+            .context("Missing rendered take metadata")?;
+        let actual_seed = take["seed"].as_u64().filter(|&v| v <= 2147483647)
+            .context("Invalid rendered seed")? as u32;
+        let recipe = a.recipe.as_mut().context("Generated recipe missing")?;
+        recipe.seed = actual_seed;
+        recipe.rendered = Some(RenderedSettings {
+            caption_origin: caption_origin.clone(), bpm, target_duration,
+            actual_duration: a.sound.data.len() as f64 / RATE as f64, device: device.clone(),
+        });
+        let source_name = clip.and_then(|c| p.assets.get(c.asset)).map(|a| a.name.as_str());
+        let title = song_title(&r, &caption_origin, source_name);
+        a.name = if count > 1 { format!("{title} (v{})", i + 1) } else { title };
+        r.seed = r.seed.saturating_add(1);
         assets.push(a);
     }
     record_timing("Generated audio decode/import", decode_started.elapsed());
@@ -334,15 +356,27 @@ pub fn generate(
     Ok(assets)
 }
 
+fn song_title(r: &Recipe, origin: &str, source: Option<&str>) -> String {
+    if !r.title.trim().is_empty() { return r.title.trim().chars().take(80).collect(); }
+    if r.mode != "text2music" && (origin == "unformatted" || r.style_caption().is_none()) {
+        let source: String = source.unwrap_or("Source").chars().take(54).collect();
+        return format!("{source} · {}", if r.mode == "cover" { "Remix" } else { "Repaint" });
+    }
+    let clause = r.prompt.split([',', '.', ';', '\n']).next().unwrap_or_default();
+    let title = clause.split_whitespace().take(6).collect::<Vec<_>>().join(" ");
+    let title: String = title.chars().take(64).collect();
+    if title.is_empty() { "Untitled song".into() } else if r.mode == "cover" { format!("{title} · Remix") } else { title }
+}
+
 // Keep the exact edited source outside the marked passage, even when the engine
 // normalizes its output or rounds the duration to a latent frame boundary.
 fn splice(p: &Project, c: &Clip, take: &Asset, range: [f64; 2]) -> Result<Asset> {
     let mut data: Vec<_> = audio::source(p, c).collect();
     let start = frames(range[0]);
-    let end = frames(range[1]).min(data.len()).min(take.sound.data.len());
+    let end = frames(range[1]).min(data.len());
     ensure!(
-        end > start,
-        "The generated audio does not cover the selection"
+        end > start && take.sound.data.len() >= end,
+        "The generated audio does not cover the entire repaint selection"
     );
     let fade = frames(0.015).min((end - start) / 2).max(1) as f32;
     for (i, (dst, src)) in data[start..end]
@@ -391,6 +425,22 @@ mod tests {
         );
         assert_eq!(a.sound.data[20000], [0.75; 2]);
         Ok(())
+    }
+    #[test]
+    fn short_repaint_cannot_silently_drop_the_end_of_a_selection() -> Result<()> {
+        let mut p = Project::default();
+        p.add(Asset::from_frames("source".into(), vec![[0.25; 2]; 48000], None)?, 0.);
+        let take = Asset::from_frames("short".into(), vec![[0.75; 2]; 24000], None)?;
+        assert!(splice(&p, &p.tracks[0].clips[0], &take, [0.2, 0.8]).is_err());
+        Ok(())
+    }
+    #[test]
+    fn legacy_remix_caption_is_not_repeated_as_style() {
+        let r = Recipe { mode: "cover".into(), prompt: "Remix the whole song".into(),
+            request: "Remix the whole song".into(), ..Default::default() };
+        assert!(r.style_caption().is_none());
+        assert!(r.target_bpm().is_none());
+        assert_eq!(song_title(&r, "unformatted", Some("Original")), "Original · Remix");
     }
     #[test]
     #[ignore = "requires a local ACE Step installation and model weights"]

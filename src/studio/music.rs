@@ -20,7 +20,7 @@ impl Summary {
     pub(super) fn from_asset(asset: &Asset) -> Self {
         Self {
             id: asset.id.clone(), name: asset.name.clone(), duration: Some(asset.duration()),
-            bpm: asset.recipe.as_ref().map(|r| r.bpm).filter(|&bpm| bpm > 0),
+            bpm: asset.recipe.as_ref().and_then(|r| r.target_bpm()),
             key: asset.recipe.as_ref().map_or_else(String::new, |r| r.key.clone()),
             favorite: asset.favorite,
             peaks: asset.sound.overview.clone(),
@@ -30,8 +30,8 @@ impl Summary {
     fn metadata(&self) -> String {
         let mut parts = Vec::new();
         if let Some(duration) = self.duration { parts.push(time(duration)[..5].to_owned()); }
-        if let Some(bpm) = self.bpm { parts.push(format!("{bpm} BPM")); }
-        if !self.key.trim().is_empty() { parts.push(self.key.clone()); }
+        if let Some(bpm) = self.bpm { parts.push(format!("{bpm} BPM target")); }
+        if !self.key.trim().is_empty() { parts.push(format!("{} target", self.key)); }
         if parts.is_empty() { "Saved song".into() } else { parts.join(" · ") }
     }
 }

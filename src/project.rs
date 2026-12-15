@@ -20,6 +20,16 @@ pub fn frames(sec: f64) -> usize {
     (sec * RATE as f64).round() as usize
 }
 
+/// Parameters actually sent to inference, not measured properties of the recording.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RenderedSettings {
+    pub caption_origin: String,
+    pub bpm: Option<u32>,
+    pub target_duration: f64,
+    pub actual_duration: f64,
+    pub device: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Recipe {
     pub mode: String,
@@ -44,6 +54,10 @@ pub struct Recipe {
     pub strength: f32,
     pub shift: f32,
     pub bpm: u32,
+    #[serde(default)]
+    pub auto_bpm: bool,
+    #[serde(default)]
+    pub rendered: Option<RenderedSettings>,
     #[serde(default)]
     pub input: Option<Box<AudioInput>>,
     #[serde(default)]
@@ -72,12 +86,29 @@ impl Default for Recipe {
             strength: 0.65,
             shift: 1.,
             bpm: 120,
+            auto_bpm: false,
+            rendered: None,
             input: None,
             parent: None,
             marked: None,
         }
     }
 }
+impl Recipe {
+    pub fn target_bpm(&self) -> Option<u32> {
+        if let Some(rendered) = &self.rendered { return rendered.bpm; }
+        // Historical source transformations could contain only a default tempo.
+        if self.auto_bpm || (self.mode != "text2music" && !self.request.is_empty()
+            && self.request.trim() == self.prompt.trim()) { None } else { Some(self.bpm) }
+    }
+    pub fn style_caption(&self) -> Option<&str> {
+        let caption = self.prompt.trim();
+        if self.rendered.as_ref().is_some_and(|r| r.caption_origin == "unformatted") { return None; }
+        if caption.is_empty() || (!self.request.trim().is_empty() && caption == self.request.trim()
+            && self.mode != "text2music") { None } else { Some(caption) }
+    }
+}
+
 // Pool existing 256-frame peaks into a bounded overview once at decode time.
 pub(crate) fn peak_overview(peaks: &[f32], limit: usize) -> Vec<f32> {
     let count = peaks.len().min(limit);
@@ -611,6 +642,14 @@ impl Project {
                     && matches!(r.mode.as_str(), "text2music" | "cover" | "repaint"),
                 "Invalid generation settings"
             );
+            if let Some(rendered) = &r.rendered {
+                ensure!(rendered.bpm.is_none_or(|bpm| (30..=300).contains(&bpm))
+                    && (10.0..=600.).contains(&rendered.target_duration)
+                    && rendered.actual_duration.is_finite() && rendered.actual_duration > 0.
+                    && rendered.actual_duration <= 1800.
+                    && matches!(rendered.caption_origin.as_str(), "planned" | "formatted" | "manual" | "unformatted"),
+                    "Invalid recorded generation metadata");
+            }
         }
         ensure!(
             self.assets

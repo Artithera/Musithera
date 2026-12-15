@@ -18,7 +18,7 @@ Editor emphasizes the timeline, compact track headers with mute/solo/volume, rec
 
 ## Music cards
 
-Use the single responsive component in `src/studio/music.rs` for every music card: Chat results, Songs, Home recent songs, Editor audio library, details and Now Playing. Match the approved reference: dark restrained row, square artwork, title and duration/BPM/key, circular play/pause control, real waveform, duration/progress and ellipsis actions. On narrow panels use the same layout in two rows. Keep unknown metadata absent, avoid simulated waveforms, and use cached overview peaks rather than repeatedly scanning raw samples. Saved inactive projects use derived catalog summaries and open the owning project when acted on; never decode every project at startup.
+Use the single responsive component in `src/studio/music.rs` for every music card: Chat results, Songs, Home recent songs, Editor audio library, details and Now Playing. Match the approved reference: dark restrained row, square artwork, title and duration/BPM/key, circular play/pause control, real waveform, duration/progress and ellipsis actions. On narrow panels use the same layout in two rows. Keep unknown metadata absent, label BPM and key as generation targets unless actually measured, avoid simulated waveforms, and use cached overview peaks rather than repeatedly scanning raw samples. Song Details separates original requests, actual formatted conditioning, and rendered duration; never label a repeated transformation instruction as an independently inferred style or invent acoustic measurements. Saved inactive projects use derived catalog summaries and open the owning project when acted on; never decode every project at startup.
 
 ## Verification
 

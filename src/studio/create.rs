@@ -219,7 +219,8 @@ fn settings(ui: &mut Ui, r: &mut Recipe) {
     ui.separator();
     ui.horizontal_wrapped(|ui| {
         label(ui, "Tempo");
-        ui.add(DragValue::new(&mut r.bpm).range(30..=300).suffix(" BPM"));
+        ui.checkbox(&mut r.auto_bpm, "Auto tempo");
+        ui.add_enabled(!r.auto_bpm, DragValue::new(&mut r.bpm).range(30..=300).suffix(" BPM"));
         label(ui, "Key");
         ui.add(
             TextEdit::singleline(&mut r.key)
@@ -235,10 +236,11 @@ fn settings(ui: &mut Ui, r: &mut Recipe) {
     });
     ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut r.random, "Random seed");
+        let max_seed = 2147483647_u32.saturating_sub(r.takes.saturating_sub(1));
         ui.add_enabled(
             !r.random,
             DragValue::new(&mut r.seed)
-                .range(0..=2147483640)
+                .range(0..=max_seed)
                 .prefix("Seed  "),
         );
         ui.add(DragValue::new(&mut r.steps).range(1..=20).prefix("Steps  "));
@@ -380,6 +382,9 @@ impl Studio {
         }
         let a = &self.p.assets[i];
         let mut r = a.recipe.clone().unwrap_or_default();
+        if let Some(rendered) = r.rendered.take() {
+            r.auto_bpm = rendered.bpm.is_none();
+        }
         r.parent = Some(a.id.clone());
         r.random = action != "Reuse";
         self.p.draft = r;
@@ -402,14 +407,22 @@ impl Studio {
         self.p.draft_manual = self.create.manual;
         self.create.advanced_open = self.create.manual;
         self.create.songs = false;
-        if action == "Remix" {
+        if matches!(action, "Remix" | "Reference" | "Repaint") {
             self.p.draft.prompt.clear();
             self.p.draft.title.clear();
+            if action != "Repaint" {
+                self.p.draft.auto_bpm = true;
+                self.p.draft.key.clear();
+                self.p.draft.timesignature.clear();
+            }
         }
         if action == "Refine" {
             self.p.draft.mode = "text2music".into();
             self.p.draft.input = None;
             self.p.draft.marked = None;
+            self.p.draft.auto_bpm = true;
+            self.p.draft.key.clear();
+            self.p.draft.timesignature.clear();
             self.p.draft.prompt.clear();
             self.p.draft.title.clear();
         }
@@ -697,7 +710,10 @@ impl Studio {
                 ui.label(RichText::new("Generation").strong().size(16.));
                 ui.add(Label::new(if self.ready { "ACE Step 1.5 · Local" } else { "Engine not configured" }).wrap());
                 label(ui, if self.create.manual { "Manual creation" } else { "AI creation" });
-                if self.create.manual { label(ui, &format!("{} BPM · {} s · {} takes", self.p.draft.bpm, self.p.draft.duration, self.p.draft.takes)); }
+                if self.create.manual {
+                    let tempo = if self.p.draft.auto_bpm { "Auto tempo".into() } else { format!("{} BPM", self.p.draft.bpm) };
+                    label(ui, &format!("{tempo} · {} s · {} takes", self.p.draft.duration, self.p.draft.takes));
+                }
                 if ui.button("Generation settings").clicked() { self.create.advanced_open = true; }
                 if let Some(job) = &self.job && job.generating {
                     ui.horizontal(|ui| { ui.spinner(); label(ui, &format!("{} s elapsed", job.started.elapsed().as_secs())); });
@@ -824,9 +840,10 @@ impl Studio {
                         info_card().show(ui, |ui| { ui.add(Label::new(summary).wrap()); });
                         for (j, &i) in turn.takes.iter().enumerate() {
                             if let Some(a) = self.p.assets.get(i) && let Some(recipe) = &a.recipe {
-                                let caption = recipe.prompt.clone();
-                                ui.add(Label::new(RichText::new(format!("{} · {} BPM · {}", &time(a.duration())[..5],
-                                    recipe.bpm, mode_name(&recipe.mode))).size(12.).color(DIM)).wrap());
+                                let caption = recipe.style_caption().unwrap_or_default().to_owned();
+                                let tempo = recipe.target_bpm().map_or(String::new(), |bpm| format!(" · {bpm} BPM target"));
+                                ui.add(Label::new(RichText::new(format!("{}{} · {}", &time(a.duration())[..5],
+                                    tempo, mode_name(&recipe.mode))).size(12.).color(DIM)).wrap());
                                 ui.push_id(("chat-take", j, i), |ui| self.take_row(ui, i, j + 1));
                                 if j == 0 && !caption.is_empty() && caption != turn.request {
                                     ui.add(Label::new(RichText::new(caption).size(14.).color(TEXT)).wrap());
@@ -985,7 +1002,7 @@ impl Studio {
             }
         });
         ui.add_space(6.);
-        label(ui, "STYLE OF MUSIC");
+        label(ui, if r.mode == "text2music" { "STYLE OF MUSIC" } else { "TRANSFORMATION DESCRIPTION" });
         let response = ui.add(
             TextEdit::multiline(&mut r.prompt)
                 .id_salt("main prompt")
@@ -1023,7 +1040,7 @@ impl Studio {
             label(ui, "LYRICS");
             ui.add(TextEdit::multiline(&mut r.lyrics)
                 .desired_width(f32::INFINITY).desired_rows(6)
-                .margin(8).char_limit(12000)
+                .margin(8).char_limit(4096)
                 .hint_text("[Verse]\nWrite or paste your lyrics…"));
             label(ui, "VOCAL LANGUAGE");
             ui.add(TextEdit::singleline(&mut r.language).desired_width(f32::INFINITY).char_limit(12));
@@ -1366,17 +1383,36 @@ impl Studio {
                 ui.label(&r.request);
                 ui.separator();
             }
-            label(ui, "STYLE OF MUSIC");
-            ui.label(&r.prompt);
-            ui.separator();
-            label(ui, "GENERATION SETTINGS");
-            ui.label(format!("{} BPM · {} steps", r.bpm, r.steps));
-            ui.label(format!("Seed {} · Shift {}", r.seed, r.shift));
-            if !r.timesignature.is_empty() { ui.label(format!("Time signature: {}", r.timesignature)); }
-            if !r.key.is_empty() { ui.label(format!("Key: {}", r.key)); }
-            if !r.instrumental {
+            if let Some(caption) = r.style_caption().filter(|caption| r.request.trim() != *caption) {
+                label(ui, "STYLE OF MUSIC");
+                ui.add(Label::new(caption).wrap());
                 ui.separator();
-                label(ui, "LYRICS");
+            } else if r.mode != "text2music" {
+                label(ui, "STYLE OF MUSIC");
+                ui.colored_label(DIM, "No separate musical caption recorded.");
+                ui.separator();
+            }
+            label(ui, "GENERATION SETTINGS");
+            let tempo = r.target_bpm().map_or_else(|| "Auto tempo".into(), |bpm| format!("{bpm} BPM target"));
+            ui.label(format!("{tempo} · {} steps", r.steps));
+            if let Some(rendered) = &r.rendered {
+                ui.label(format!("Target {:.1} s · Rendered {:.1} s", rendered.target_duration, rendered.actual_duration));
+                ui.label(format!("{} · {}", rendered.device.to_uppercase(), match rendered.caption_origin.as_str() {
+                    "planned" => "AI caption",
+                    "formatted" => "AI formatted caption",
+                    "manual" => "Manual caption",
+                    _ => "Unformatted input",
+                }));
+            }
+            ui.label(format!("Seed {} · Shift {}", r.seed, r.shift));
+            if r.mode != "text2music" { ui.label(format!("Source strength: {:.0}%", r.strength * 100.)); }
+            if r.instrumental { label(ui, "Instrumental conditioning"); }
+            else if r.lyrics.trim().is_empty() { label(ui, "No explicit lyrics conditioning"); }
+            if !r.timesignature.is_empty() { ui.label(format!("Time signature target: {}", r.timesignature)); }
+            if !r.key.is_empty() { ui.label(format!("Key target: {}", r.key)); }
+            if !r.instrumental && !r.lyrics.trim().is_empty() {
+                ui.separator();
+                label(ui, "LYRICS CONDITIONING");
                 ui.label(&r.lyrics);
             }
             if let Some(input) = &r.input {

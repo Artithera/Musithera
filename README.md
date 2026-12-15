@@ -54,13 +54,13 @@ checkpoints/Qwen3-Embedding-0.6B/model.safetensors
 checkpoints/vae/diffusion_pytorch_model.safetensors
 ```
 
-Default AI creation also requires the local planning checkpoint at `checkpoints/acestep-5Hz-lm-0.6B`. Choose **Manual** in creation Settings to generate without the planner. The planning model runs on CPU before the Turbo audio model loads, reducing simultaneous GPU memory demand. CUDA inference requests CPU offloading; use **CPU only** in the local engine settings when necessary. Hardware and checkpoint compatibility affect generation speed and feasibility.
+Automatic text-to-music creation requires the local planning checkpoint at `checkpoints/acestep-5Hz-lm-0.6B`. Automatic Remix and Repaint also use this checkpoint to format musical captions. If it is missing, source transformations use the unformatted input and explicitly identify it as such. Choose **Manual** in creation Settings to generate without the planner. The planning model runs on CPU before the Turbo audio model loads, reducing simultaneous GPU memory demand. CUDA inference requests CPU offloading; use **CPU only** in the local engine settings when necessary. Hardware and checkpoint compatibility affect generation speed and feasibility.
 
 Engine discovery checks `MUSITHERA_ACE`, then the saved path in `%LOCALAPPDATA%\Musithera\engine.txt`, then the ACE-Step-1.5 directory beside the source checkout at build time. The application launches the selected installation's Python interpreter with offline Hugging Face and Transformers settings. It does not install packages or download models automatically.
 
 ## Performance
 
-Song artwork is prepared in the background and cached locally. A persistent Python worker imports the ACE Step runtime ahead of generation when the engine is configured. The worker reuses loaded models when memory permits, releases them under memory pressure and after three minutes of inactivity, and restarts on cancellation or runtime errors. The planning precision and audio generation settings are unchanged.
+Song artwork is prepared in the background and cached locally. A persistent Python worker imports the ACE Step runtime ahead of generation when the engine is configured. The worker reuses loaded models when memory permits, releases them under memory pressure and after three minutes of inactivity, and restarts on cancellation or runtime errors. Planning precision and the Turbo model are unchanged; automatic source transformations now include a caption formatting pass. The runtime reports CUDA compute capability and actionable memory errors.
 
 Timings are recorded in `%LOCALAPPDATA%\Musithera\performance.log` for runtime imports, planning, model loading, take rendering, audio import, startup artwork and project storage. Actual performance depends on hardware, memory, model initialization and generation settings.
 
@@ -75,7 +75,7 @@ Musithera uses one charcoal and violet design system across Home, Chat, Songs, E
 3. Preview generated audio, open **Songs** to browse your library, or choose **Refine** to continue a song's musical direction. Use **New session** to clear the creation draft without deleting existing audio.
 4. Use **Settings → Manual** to control generation mode, instrumental/vocal settings, reference audio, duration, tempo, key, takes, seed, steps and shift directly.
 
-AI creation uses a local language model to plan the musical description, lyrics, tempo, key and duration. Generation parameters guide the model but do not guarantee exact musical results. New tracks support 10–240 seconds and one to four takes per request. Use the square **+** beside the prompt, select **Remix**, then **Import from computer** or choose a song from session audio. Remix passes the complete source song to ACE Step cover mode, matches its duration and bypasses text-only planning. Sources of 10–600 seconds are accepted; actual runtime and hardware limits may be lower, and unexpectedly shortened results are rejected. Style reference is separate and uses the first 30 seconds for style conditioning; repaint remains a selected-range operation.
+AI creation uses a local language model to plan the musical description, lyrics, tempo, key and duration. Generation parameters guide the model but do not guarantee exact musical results. Song Details keeps the original request separate from the actual conditioning caption, distinguishes target tempo/key from measured audio properties, records target and rendered lengths and the inference device, and displays the actual per-take seed when reported. Automatic source transformations preserve known source vocal conditioning and avoid forcing imported songs to instrumental. Unknown BPM and key remain automatic unless explicitly requested. Older songs retain their original recorded prompts; duplicate instructions are not presented as a separate style. Manual captions are limited to 512 characters and lyrics to 4096 characters. New tracks support 10–240 seconds and one to four takes per request. Use the square **+** beside the prompt, select **Remix**, then **Import from computer** or choose a song from session audio. Remix passes the complete source song to ACE Step cover mode, matches its duration and formats the requested musical style without changing the task or source length. Sources of 10–600 seconds are accepted; actual runtime and hardware limits may be lower, and unexpectedly shortened results are rejected. Style reference is separate and uses the first 30 seconds for style conditioning; repaint remains a selected-range operation.
 
 Playback continues when switching Home, Chat, Songs and Editor within a project. Opening a different project stops the current transport. Playback monitor volume is shared across workspaces, remembered in `%LOCALAPPDATA%\Musithera\volume.txt`, and independent of mixing and export gain.
 
@@ -154,5 +154,7 @@ cargo check --locked
 cargo test --release --locked
 cargo clippy --release --all-targets --locked -- -D warnings
 ```
+
+Run `python tests/test_ace_adapter.py` for dependency-free mocked conditioning tests. These test planning logic, not model output.
 
 The optional `cargo test --release --locked local_round_trip -- --ignored --nocapture` runs actual local generation, remix and reconstruction when the engine and checkpoints are available. It checks nonempty output and duration, not subjective musical quality.

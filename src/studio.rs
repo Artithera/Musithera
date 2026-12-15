@@ -121,7 +121,9 @@ pub struct Studio {
 }
 fn compose_recipe(draft: &Recipe, manual: bool) -> Recipe {
     let mut recipe = draft.clone();
-    recipe.auto_plan = !manual && recipe.mode == "text2music";
+    recipe.auto_plan = !manual;
+    if !manual { recipe.auto_bpm = true; }
+    recipe.rendered = None;
     recipe.request = recipe.prompt.clone();
     recipe
 }
@@ -359,7 +361,11 @@ impl Studio {
         let mut p = self.p.clone();
         let root = self.root.clone();
         let editor = self.editor;
-        if editor { p.recipe.auto_plan = false; }
+        if editor {
+            p.recipe.auto_plan = false;
+            p.recipe.rendered = None;
+            p.recipe.request = p.recipe.prompt.clone();
+        }
         let clip = if editor {
             if p.recipe.mode == "text2music" {
                 None
@@ -368,7 +374,7 @@ impl Studio {
             }
         } else {
             p.recipe = compose_recipe(&p.draft, self.create.manual);
-            if p.recipe.auto_plan && !p.recipe.prompt.trim().is_empty() {
+            if p.recipe.auto_plan && p.recipe.mode == "text2music" && !p.recipe.prompt.trim().is_empty() {
                 if let Some(parent) = p.recipe.parent.as_ref().and_then(|id| p.assets.iter().find(|a| &a.id == id))
                     && let Some(previous) = &parent.recipe
                 {
@@ -969,7 +975,8 @@ mod composer_remix_tests {
             let automatic = compose_recipe(&draft, false);
             assert_eq!(automatic.mode, mode);
             assert_eq!(automatic.request, draft.prompt);
-            assert_eq!(automatic.auto_plan, mode == "text2music");
+            assert!(automatic.auto_plan);
+            assert!(automatic.auto_bpm);
             assert!(!compose_recipe(&draft, true).auto_plan);
         }
     }

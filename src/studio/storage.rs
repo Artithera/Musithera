@@ -8,6 +8,8 @@ pub(super) struct Entry {
     pub id: String,
     pub name: String,
     pub modified: u64,
+    #[serde(default)]
+    schema: u32,
     pub chats: Vec<(usize, String, u64)>,
     pub songs: Vec<(usize, String, u64)>,
     #[serde(default)]
@@ -25,7 +27,7 @@ impl Entry {
             }
         }
         Self {
-            id, name: project.name.clone(), modified,
+            id, name: project.name.clone(), modified, schema: 2,
             chats: project.conversations.iter().enumerate().map(|(i, chat)|
                 (i, chat.name.clone(), chat.turns.last().map_or(0, |turn| turn.submitted_at))).collect(),
             songs: project.assets.iter().enumerate().filter(|(_, asset)| asset.recipe.is_some())
@@ -97,15 +99,20 @@ pub(super) fn entries() -> Vec<Entry> {
             && cache_meta.len() <= 16 * 1024 * 1024
             && cache_meta.modified().ok().zip(meta.modified().ok()).is_some_and(|(c, p)| c >= p)
             && let Ok(file) = fs::File::open(&cache)
-            && let Ok(entry) = serde_json::from_reader::<_, Entry>(std::io::BufReader::new(file))
+            && let Ok(mut entry) = serde_json::from_reader::<_, Entry>(std::io::BufReader::new(file))
             && entry.id == id && entry.modified == modified
-        { return Some(entry); }
+        {
+            if entry.schema < 2 {
+                for summary in entry.previews.values_mut() { summary.bpm = None; summary.key.clear(); }
+            }
+            return Some(entry);
+        }
         // Older projects are indexed from JSON metadata only, without decoding audio.
         let catalog = fs::File::open(&path).ok().and_then(|file|
             serde_json::from_reader::<_, Catalog>(std::io::BufReader::new(file)).ok());
         let Some(catalog) = catalog else {
             let name = fs::read_to_string(item.path().join("name.txt")).unwrap_or_else(|_| "Unreadable project".into());
-            return Some(Entry { id, name, modified, chats: vec![], songs: vec![], previews: Default::default() });
+            return Some(Entry { id, name, modified, schema: 2, chats: vec![], songs: vec![], previews: Default::default() });
         };
         let mut completion = std::collections::HashMap::new();
         for chat in &catalog.conversations {
@@ -116,7 +123,7 @@ pub(super) fn entries() -> Vec<Entry> {
             }
         }
         let entry = Entry {
-            id, name: catalog.name, modified,
+            id, name: catalog.name, modified, schema: 2,
             chats: catalog.conversations.into_iter().enumerate().map(|(i, chat)|
                 (i, chat.name, chat.turns.last().map_or(0, |t| t.submitted_at))).collect(),
             songs: catalog.assets.into_iter().enumerate().filter(|(_, a)| a.recipe.is_some())
