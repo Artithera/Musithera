@@ -23,8 +23,6 @@ set "RUN=0"
 cd /d "%~2" || goto error
 shift
 shift
-rem Double-clicking with no arguments should update, build and launch.
-if "%~1"=="" set "RUN=1"
 set "MODE=auto"
 set "PULL=1"
 set "FLAGS="
@@ -157,7 +155,7 @@ goto cleanup
 
 :help
 echo Usage: build.bat [--offline ^| --online] [--no-pull] [--test] [--run] [--pause ^| --no-pause]
-echo   Default    Update main, build and launch when invoked without arguments.
+echo   Default    Update main and build without launching.
 echo   --offline  Skip Git updates and use cached dependencies only.
 echo   --online   Allow Cargo network access without a cache check.
 echo   --no-pull  Build the current checkout without updating Git.
