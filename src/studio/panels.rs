@@ -96,6 +96,10 @@ fn knob(ui: &mut Ui, name: &str, value: &mut f32, range: std::ops::RangeInclusiv
 }
 impl Studio {
     pub(super) fn layout(&mut self, ctx: &Context) {
+        if !self.editor {
+            self.create_ui_main(ctx);
+            return;
+        }
         TopBottomPanel::top("header")
             .frame(
                 BoxFrame::new()
@@ -286,10 +290,6 @@ impl Studio {
                     });
                 });
             });
-        if !self.editor {
-            self.create_ui_main(ctx);
-            return;
-        }
         SidePanel::left("tools")
             .resizable(true)
             .default_width(316.)
