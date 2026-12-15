@@ -6,6 +6,7 @@ Musithera is a native Windows AI music creation application written in Rust. Des
 
 | Workspace | Purpose |
 | --- | --- |
+| **Home** | Centered music prompt and recent activity. Submitting starts a new chat in the current project. |
 | **Chat** | Natural language song creation, local musical planning, reference audio, generation progress and follow-up prompts. |
 | **Songs** | Browse generated tracks, search, favorite, preview, inspect, download, reuse or refine songs. |
 | **Editor** | Record, import, arrange, trim, mix, process and export audio; sketch notes using the piano roll. |
@@ -65,11 +66,11 @@ Timings are recorded in `%LOCALAPPDATA%\Musithera\performance.log` for runtime i
 
 ## Interface
 
-Musithera uses one charcoal and violet design system across Home, Chat, Songs, Editor and Settings. Home opens by default with creation, library and editor shortcuts plus recent saved activity. The shared sidebar contains expandable projects and their saved chats. Select a chat directly to open its project. Chat has a bottom composer, inline take cards, actual generation progress and a collapsible overview/player on wide windows. The Editor offers arrangement, piano roll, mixer and master views with an optional inspector. All editing remains local.
+Musithera uses one charcoal and violet design system across Home, Chat, Songs, Editor and Settings. Home opens by default with the centered music composer and recent saved activity underneath. Submitting a Home prompt creates a new chat while preserving other conversation drafts. The shared sidebar contains expandable projects and their saved chats. Select a chat directly to open its project. Chat has a bottom composer, inline take cards, actual generation progress and a collapsible overview/player on wide windows. A shared song card across the interface shows artwork, duration, BPM and key when available, real audio waveforms, playback, seeking and an actions menu. Waveforms are derived from cached peaks; older inactive project catalogs show unavailable waveforms until the project is opened and saved. The Editor offers arrangement, piano roll, mixer and master views with an optional inspector. All editing remains local.
 
 ## Creating music
 
-1. Open **Chat**, describe the music you want, and press the send button or Ctrl+Enter. Include genre, mood, instruments, vocals, structure, tempo and intended duration where useful.
+1. Open **Home** to start a new conversation or **Chat** to continue one, describe the music you want, and press the send button or Ctrl+Enter. Include genre, mood, instruments, vocals, structure, tempo and intended duration where useful.
 2. Follow the Musithera response in the conversation. It displays a spinner, elapsed time and reported stages such as planning, loading models, rendering takes and importing audio. Cancel when needed. Errors appear in the conversation, and failed prompts remain available to edit or retry.
 3. Preview generated audio, open **Songs** to browse your library, or choose **Refine** to continue a song's musical direction. Use **New session** to clear the creation draft without deleting existing audio.
 4. Use **Settings → Manual** to control generation mode, instrumental/vocal settings, reference audio, duration, tempo, key, takes, seed, steps and shift directly.

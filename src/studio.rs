@@ -21,6 +21,7 @@ mod artwork;
 mod create;
 mod home;
 mod icons;
+mod music;
 mod theme;
 mod panels;
 mod preferences;
@@ -43,7 +44,7 @@ enum Output {
     Done(String),
 }
 #[derive(Clone, Copy)]
-enum Destination { Home, Chat(Option<usize>), Song(usize), Editor }
+enum Destination { Home, Chat(Option<usize>), Song(usize), SongAction(usize, music::Action), Editor }
 
 enum Event {
     Progress(String),
@@ -918,7 +919,7 @@ impl eframe::App for Studio {
         if self.closing && !self.dirty && !self.save_due && self.recovery.is_none() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if self.busy() || self.rec.is_some() || self.playback.is_some() || self.closing {
+        if self.busy() || self.rec.is_some() || self.playback.is_some() || self.preview.is_some() || self.closing {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }

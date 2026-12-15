@@ -2,7 +2,7 @@
 
 ## Direction
 
-Use the approved Home, Chat and Editor references as the visual foundation: dark minimalist desktop music creation, not a therapy product. Home is the landing dashboard, Chat is the primary AI creation workflow, Songs is the library and Editor is the audio workstation. Keep every control tied to real functionality.
+Use the approved Home, Chat and Editor references as the visual foundation: dark minimalist desktop music creation, not a therapy product. Home is the centered creation composer with recent activity below, Chat is the ongoing AI creation workflow, Songs is the library and Editor is the audio workstation. Keep every control tied to real functionality.
 
 ## Shared theme
 
@@ -10,11 +10,15 @@ Use the approved Home, Chat and Editor references as the visual foundation: dark
 
 ## Navigation and interaction
 
-One sidebar across workspaces: Home, Chat, Songs and Editor, followed by expandable project folders with nested chats. Open any saved chat directly. Settings and save status remain at the bottom. Home activity comes from real project, song and chat metadata; do not invent timestamps or placeholder results. Maintain accessible labels/tooltips and responsive spacing.
+One sidebar across workspaces: Home, Chat, Songs and Editor, followed by expandable project folders with nested chats. Open any saved chat directly. Settings and save status remain at the bottom. Home activity comes from real project, song and chat metadata; do not invent timestamps or placeholder results. Do not add navigation cards above the centered composer. Home submissions start a new chat in the active project and preserve existing chat drafts and settings. Maintain accessible labels/tooltips and responsive spacing.
 
 Chat uses right-aligned user bubbles, left-aligned assistant feedback, avatars and timestamps when recorded. Constrain long prompts and keep the composer anchored at the bottom. Use actual progress events and support cancellation, errors, retry and saved results. The overview panel displays project/session information, generation controls and playback; hide it on narrow windows. No mood tracking or clinical functionality is implied by the references.
 
 Editor emphasizes the timeline, compact track headers with mute/solo/volume, recognizable waveforms, purple playhead and shared transport. Arrangement, piano roll, mixer, master and optional inspector expose existing features only. Do not invent stems, MIDI clips, collaboration or unsupported controls. Preserve editing semantics, project compatibility and local generation. Keep shared monitor volume independent from the mix and exports.
+
+## Music cards
+
+Use the single responsive component in `src/studio/music.rs` for every music card: Chat results, Songs, Home recent songs, Editor audio library, details and Now Playing. Match the approved reference: dark restrained row, square artwork, title and duration/BPM/key, circular play/pause control, real waveform, duration/progress and ellipsis actions. On narrow panels use the same layout in two rows. Keep unknown metadata absent, avoid simulated waveforms, and use cached overview peaks rather than repeatedly scanning raw samples. Saved inactive projects use derived catalog summaries and open the owning project when acted on; never decode every project at startup.
 
 ## Verification
 

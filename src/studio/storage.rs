@@ -10,6 +10,8 @@ pub(super) struct Entry {
     pub modified: u64,
     pub chats: Vec<(usize, String, u64)>,
     pub songs: Vec<(usize, String, u64)>,
+    #[serde(default)]
+    pub previews: std::collections::HashMap<usize, super::music::Summary>,
 }
 
 impl Entry {
@@ -28,6 +30,8 @@ impl Entry {
                 (i, chat.name.clone(), chat.turns.last().map_or(0, |turn| turn.submitted_at))).collect(),
             songs: project.assets.iter().enumerate().filter(|(_, asset)| asset.recipe.is_some())
                 .map(|(i, asset)| (i, asset.name.clone(), completion.get(&i).copied().unwrap_or(0))).collect(),
+            previews: project.assets.iter().enumerate().filter(|(_, asset)| asset.recipe.is_some())
+                .map(|(i, asset)| (i, super::music::Summary::from_asset(asset))).collect(),
         }
     }
 }
@@ -101,7 +105,7 @@ pub(super) fn entries() -> Vec<Entry> {
             serde_json::from_reader::<_, Catalog>(std::io::BufReader::new(file)).ok());
         let Some(catalog) = catalog else {
             let name = fs::read_to_string(item.path().join("name.txt")).unwrap_or_else(|_| "Unreadable project".into());
-            return Some(Entry { id, name, modified, chats: vec![], songs: vec![] });
+            return Some(Entry { id, name, modified, chats: vec![], songs: vec![], previews: Default::default() });
         };
         let mut completion = std::collections::HashMap::new();
         for chat in &catalog.conversations {
@@ -117,6 +121,7 @@ pub(super) fn entries() -> Vec<Entry> {
                 (i, chat.name, chat.turns.last().map_or(0, |t| t.submitted_at))).collect(),
             songs: catalog.assets.into_iter().enumerate().filter(|(_, a)| a.recipe.is_some())
                 .map(|(i, a)| (i, a.name, completion.get(&i).copied().unwrap_or(0))).collect(),
+            previews: Default::default(),
         };
         if let Ok(json) = serde_json::to_string(&entry) { let _ = write_text(&cache, &json); }
         Some(entry)
@@ -152,7 +157,15 @@ pub(super) fn save(id: &str, project: &Project) -> Result<()> {
 }
 pub(super) fn load(id: &str) -> Result<Project> {
     let started = Instant::now();
-    let p = Project::load(&dir(id)?.join("Project.muse"))?;
+    let folder = dir(id)?;
+    let manifest = folder.join("Project.muse");
+    let p = Project::load(&manifest)?;
+    if let Ok(meta) = fs::metadata(&manifest) {
+        let modified = meta.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        if let Ok(json) = serde_json::to_string(&Entry::from_project(id.to_owned(), &p, modified)) {
+            let _ = write_text(&folder.join("catalog.json"), &json);
+        }
+    }
     activate(id)?;
     engine::record_timing("Project restore", started.elapsed());
     Ok(p)
@@ -186,9 +199,12 @@ mod tests {
         let entry = Entry::from_project("test".into(), &project, 300);
         assert_eq!(entry.chats, vec![(0, "My chat".into(), 100)]);
         assert_eq!(entry.songs, vec![(1, "Song".into(), 200)]);
+        assert_eq!(entry.previews[&1].peaks, vec![0.2]);
+        assert_eq!(entry.previews[&1].bpm, Some(120));
         let restored: Entry = serde_json::from_str(&serde_json::to_string(&entry)?)?;
         assert_eq!(restored.chats, entry.chats);
         assert_eq!(restored.songs, entry.songs);
+        assert_eq!(restored.previews[&1].peaks, entry.previews[&1].peaks);
         Ok(())
     }
 }

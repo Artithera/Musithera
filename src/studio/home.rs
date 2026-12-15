@@ -1,4 +1,4 @@
-use super::{*, theme::*, icons::{self, Glyph}};
+use super::{*, theme::*, icons::{self, Glyph}, music::{self, Action}, create::centered};
 use eframe::egui::{Frame as Card, *};
 
 pub(super) fn age(stamp: u64) -> String {
@@ -12,92 +12,85 @@ pub(super) fn age(stamp: u64) -> String {
     }
 }
 
-fn action_card(ui: &mut Ui, glyph: Glyph, title: &str, description: &str, width: f32) -> bool {
-    let (r, response) = ui.allocate_exact_size(vec2(width, 152.), Sense::click());
-    let p = ui.painter_at(r);
-    p.rect_filled(r, 8, if response.hovered() { ELEVATED } else { SURFACE });
-    p.rect_stroke(r, 8, Stroke::new(1_f32, BORDER), StrokeKind::Inside);
-    icons::draw(&p, Rect::from_min_size(r.min + vec2(17.,18.), Vec2::splat(34.)), glyph, LAVENDER);
-    p.text(r.min + vec2(18.,68.), Align2::LEFT_TOP, title, FontId::proportional(20.), TEXT);
-    let galley = ui.fonts(|f| f.layout(description.to_owned(), FontId::proportional(14.), DIM, (r.width()-42.).max(1.)));
-    p.galley(r.min + vec2(18.,98.), galley, DIM);
-    icons::draw(&p, Rect::from_center_size(r.right_center()-vec2(17.,0.),Vec2::splat(15.)), Glyph::Chevron, DIM);
-    ui.is_enabled() && response.on_hover_cursor(CursorIcon::PointingHand).clicked()
-}
-
 impl Studio {
     pub(super) fn home_page(&mut self, ui: &mut Ui) {
+        self.prepare_home();
+        let top = (ui.available_height() * 0.5 - 112.).max(24.);
         ScrollArea::vertical().id_salt("home-dashboard").auto_shrink([false,false]).show(ui, |ui| {
-            ui.add_space(26.);
-            ui.label(RichText::new("Welcome to Musithera").size(34.).strong());
-            ui.add(Label::new(RichText::new("Imagine, create, refine and arrange your music.").size(17.).color(DIM)).wrap());
-            ui.add_space(27.);
-            let actions = [
-                (Glyph::Chat, "Start a chat", "Create and refine music with local AI.", 0),
-                (Glyph::Music, "Browse songs", "Listen to and manage your creations.", 1),
-                (Glyph::Editor, "Open editor", "Arrange, mix and edit your audio.", 2),
-            ];
-            let available = ui.available_width();
-            let columns = if available >= 690. { 3 } else if available >= 440. { 2 } else { 1 };
-            let width = ((available - (columns-1) as f32 * 12.) / columns as f32).max(1.);
-            for group in actions.chunks(columns) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.;
-                    for &(glyph, title, description, action) in group {
-                        ui.add_enabled_ui(self.rec.is_none() && (action != 0 || !self.busy()), |ui| {
-                            if action_card(ui,glyph,title,description,width) {
-                                match action {
-                                    0 => self.new_creation(),
-                                    1 => self.navigate(Destination::Song(usize::MAX)),
-                                    _ => self.navigate(Destination::Editor),
+            ui.add_space(top);
+            centered(ui, 820., |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("What do you want to create?").size(31.).strong());
+                    ui.add(Label::new(RichText::new("Turn your ideas into music.").size(15.).color(DIM)).wrap());
+                });
+                ui.add_space(14.);
+                self.prompt_card(ui, false);
+                ui.add_space(29.);
+                ui.label(RichText::new("Recent activity").size(23.).strong());
+                ui.add_space(7.);
+                let mut recent = Vec::new();
+                for entry in self.catalog_entries() {
+                    for (i, name, stamp) in entry.chats {
+                        recent.push((if stamp == 0 { entry.modified } else { stamp }, entry.id.clone(), entry.name.clone(), name, Glyph::Chat, Destination::Chat(Some(i)), stamp > 0, None));
+                    }
+                    for (i, name, stamp) in entry.songs.into_iter().rev() {
+                        let summary = entry.previews.get(&i).cloned().unwrap_or_else(|| music::Summary {
+                            name: name.clone(), ..Default::default()
+                        });
+                        recent.push((if stamp == 0 { entry.modified } else { stamp }, entry.id.clone(), entry.name.clone(), name, Glyph::Music, Destination::Song(i), stamp > 0, Some(summary)));
+                    }
+                    if entry.modified > 0 {
+                        recent.push((entry.modified, entry.id, entry.name.clone(), entry.name, Glyph::Editor, Destination::Editor, true, None));
+                    }
+                }
+                recent.sort_by(|a,b| b.0.cmp(&a.0));
+                if recent.is_empty() {
+                    Card::new().fill(SURFACE).corner_radius(8).inner_margin(18).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        ui.colored_label(DIM, "Your projects, chats and songs will appear here as you create.");
+                    });
+                }
+                let all_id = ui.id().with("recent-all");
+                let all = ui.ctx().data(|data| data.get_temp::<bool>(all_id)).unwrap_or(false);
+                if recent.len() > 8 && ui.button(if all { "Show less" } else { "View all activity" }).clicked() {
+                    ui.ctx().data_mut(|data| data.insert_temp(all_id, !all));
+                }
+                let limit = if all { recent.len() } else { 8 };
+                for (stamp, id, project, name, glyph, target, exact_time, summary) in recent.into_iter().take(limit) {
+                    if let Destination::Song(i) = target {
+                        ui.push_id(("home-song", &id, i), |ui| {
+                            if id == self.managed_id && self.p.assets.get(i).is_some() {
+                                self.take_row(ui, i, 0);
+                            } else if let Some(summary) = summary {
+                                let editable = !self.busy() && self.rec.is_none();
+                                let texture = self.song_texture(&summary.id);
+                                let mut items = music::song_menu(summary.favorite, editable).to_vec();
+                                // Old catalogs did not record favorites; avoid showing a false toggle state.
+                                if summary.id.is_empty() { items.retain(|(a, _, _)| *a != Action::Favorite); }
+                                items.push((Action::OpenEditor, "Open in editor", editable));
+                                if let Some(action) = music::card(ui, &summary, texture, false, false, 0., &items, true)
+                                    && editable
+                                {
+                                    self.open_saved_at(id.clone(), Destination::SongAction(i, action));
                                 }
                             }
                         });
+                        continue;
                     }
-                });
-            }
-            ui.add_space(26.);
-            ui.label(RichText::new("Recent activity").size(23.).strong());
-            ui.add_space(7.);
-            let mut recent = Vec::new();
-            for entry in self.catalog_entries() {
-                for (i, name, stamp) in entry.chats {
-                    recent.push((if stamp == 0 { entry.modified } else { stamp }, entry.id.clone(), entry.name.clone(), name, Glyph::Chat, Destination::Chat(Some(i)), stamp > 0));
+                    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 66.), Sense::click());
+                    let p = ui.painter_at(r);
+                    p.rect_filled(r, 7, if response.hovered() { ELEVATED } else { SURFACE });
+                    icons::draw(&p, Rect::from_center_size(r.left_center()+vec2(30.,0.),Vec2::splat(24.)), glyph, LAVENDER);
+                    let kind = match target { Destination::Chat(_) => "Chat", Destination::Song(_) => "Song", _ => "Project" };
+                    let body = p.with_clip_rect(Rect::from_min_size(r.min+vec2(58.,0.),vec2((r.width()-205.).max(1.),r.height())));
+                    body.text(r.min+vec2(60.,12.),Align2::LEFT_TOP,&name,FontId::proportional(16.),TEXT);
+                    body.text(r.min+vec2(60.,36.),Align2::LEFT_TOP,format!("{project} · {kind}"),FontId::proportional(13.),DIM);
+                    p.text(r.right_center()-vec2(32.,0.),Align2::RIGHT_CENTER,
+                        if exact_time { age(stamp) } else { "Saved".into() },FontId::proportional(12.),DIM);
+                    icons::draw(&p,Rect::from_center_size(r.right_center()-vec2(15.,0.),Vec2::splat(14.)),Glyph::Chevron,DIM);
+                    if response.on_hover_text(name).clicked() && !self.busy() && self.rec.is_none() { self.open_saved_at(id, target); }
                 }
-                for (i, name, stamp) in entry.songs.into_iter().rev() {
-                    recent.push((if stamp == 0 { entry.modified } else { stamp }, entry.id.clone(), entry.name.clone(), name, Glyph::Music, Destination::Song(i), stamp > 0));
-                }
-                if entry.modified > 0 {
-                    recent.push((entry.modified, entry.id, entry.name.clone(), entry.name, Glyph::Editor, Destination::Editor, true));
-                }
-            }
-            recent.sort_by(|a,b| b.0.cmp(&a.0));
-            if recent.is_empty() {
-                Card::new().fill(SURFACE).corner_radius(8).inner_margin(18).show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.colored_label(DIM, "Your projects, chats and songs will appear here as you create.");
-                });
-            }
-            let all_id = ui.id().with("recent-all");
-            let all = ui.ctx().data(|data| data.get_temp::<bool>(all_id)).unwrap_or(false);
-            if recent.len() > 8 && ui.button(if all { "Show less" } else { "View all activity" }).clicked() {
-                ui.ctx().data_mut(|data| data.insert_temp(all_id, !all));
-            }
-            let limit = if all { recent.len() } else { 8 };
-            for (stamp, id, project, name, glyph, target, exact_time) in recent.into_iter().take(limit) {
-                let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 66.), Sense::click());
-                let p = ui.painter_at(r);
-                p.rect_filled(r, 7, if response.hovered() { ELEVATED } else { SURFACE });
-                icons::draw(&p, Rect::from_center_size(r.left_center()+vec2(30.,0.),Vec2::splat(24.)), glyph, LAVENDER);
-                let kind = match target { Destination::Chat(_) => "Chat", Destination::Song(_) => "Song", _ => "Project" };
-                let body = p.with_clip_rect(Rect::from_min_size(r.min+vec2(58.,0.),vec2((r.width()-205.).max(1.),r.height())));
-                body.text(r.min+vec2(60.,12.),Align2::LEFT_TOP,&name,FontId::proportional(16.),TEXT);
-                body.text(r.min+vec2(60.,36.),Align2::LEFT_TOP,format!("{project} · {kind}"),FontId::proportional(13.),DIM);
-                p.text(r.right_center()-vec2(32.,0.),Align2::RIGHT_CENTER,
-                    if exact_time { age(stamp) } else { "Saved".into() },FontId::proportional(12.),DIM);
-                icons::draw(&p,Rect::from_center_size(r.right_center()-vec2(15.,0.),Vec2::splat(14.)),Glyph::Chevron,DIM);
-                if response.on_hover_text(name).clicked() && !self.busy() && self.rec.is_none() { self.open_saved_at(id, target); }
-            }
+            });
         });
     }
 }

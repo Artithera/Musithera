@@ -78,10 +78,21 @@ impl Default for Recipe {
         }
     }
 }
+// Pool existing 256-frame peaks into a bounded overview once at decode time.
+pub(crate) fn peak_overview(peaks: &[f32], limit: usize) -> Vec<f32> {
+    let count = peaks.len().min(limit);
+    (0..count).map(|i| {
+        let start = i * peaks.len() / count;
+        let end = (i + 1) * peaks.len() / count;
+        peaks[start..end].iter().copied().fold(0_f32, f32::max).clamp(0., 1.)
+    }).collect()
+}
+
 #[derive(Default)]
 pub struct Sound {
     pub data: Vec<Frame>,
     pub peaks: Vec<f32>,
+    pub overview: Vec<f32>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Asset {
@@ -121,7 +132,7 @@ impl Asset {
             id: hash.finalize().to_hex().to_string(),
             recipe,
             favorite: false,
-            sound: Arc::new(Sound { data, peaks }),
+            sound: Arc::new(Sound { overview: peak_overview(&peaks, 192), data, peaks }),
         })
     }
     pub fn decode(path: &Path, recipe: Option<Recipe>) -> Result<Self> {
@@ -361,6 +372,12 @@ pub struct Project {
     #[serde(default)]
     pub active_chat: Option<usize>,
     #[serde(default)]
+    pub last_chat: Option<usize>,
+    #[serde(default)]
+    pub home_draft: Recipe,
+    #[serde(default)]
+    pub home_manual: bool,
+    #[serde(default)]
     pub draft_manual: bool,
     #[serde(default)]
     chats_initialized: bool,
@@ -379,6 +396,9 @@ impl Default for Project {
             sketch: Default::default(),
             conversations: Conversations::default(),
             active_chat: None,
+            last_chat: None,
+            home_draft: Recipe::default(),
+            home_manual: false,
             draft_manual: false,
             chats_initialized: true,
         }
@@ -389,12 +409,25 @@ impl Project {
         if let Some(chat) = self.active_chat.and_then(|i| self.conversations.get_mut(i)) {
             chat.draft = self.draft.clone();
             chat.manual = self.draft_manual;
+        } else {
+            self.home_draft = self.draft.clone();
+            self.home_manual = self.draft_manual;
+        }
+    }
+    pub fn leave_chat(&mut self) {
+        if let Some(index) = self.active_chat {
+            self.remember_draft();
+            self.last_chat = Some(index);
+            self.active_chat = None;
+            self.draft = self.home_draft.clone();
+            self.draft_manual = self.home_manual;
         }
     }
     pub fn select_chat(&mut self, index: usize) {
         if index >= self.conversations.len() || self.active_chat == Some(index) { return; }
         self.remember_draft();
         self.active_chat = Some(index);
+        self.last_chat = Some(index);
         self.draft = self.conversations[index].draft.clone();
         self.draft_manual = self.conversations[index].manual;
     }
@@ -405,6 +438,7 @@ impl Project {
             name: "New session".into(), ..Default::default()
         });
         self.active_chat = Some(index);
+        self.last_chat = Some(index);
         self.draft = Recipe::default();
         self.draft_manual = false;
         index
@@ -413,11 +447,16 @@ impl Project {
         if index >= self.conversations.len() { return; }
         self.remember_draft();
         self.conversations.remove(index);
+        self.last_chat = match self.last_chat {
+            Some(i) if i == index => None,
+            Some(i) if i > index => Some(i - 1),
+            other => other,
+        };
         match self.active_chat {
             Some(i) if i == index => {
                 self.active_chat = None;
-                self.draft = Recipe::default();
-                self.draft_manual = false;
+                self.draft = self.home_draft.clone();
+                self.draft_manual = self.home_manual;
             }
             Some(i) if i > index => self.active_chat = Some(i - 1),
             _ => {}
@@ -430,6 +469,8 @@ impl Project {
             self.new_chat();
             self.draft = draft;
             self.draft_manual = manual;
+            self.home_draft = Recipe::default();
+            self.home_manual = false;
         }
         let chat = &mut self.conversations[self.active_chat.unwrap()];
         if chat.turns.is_empty() && chat.name == "New session" {
@@ -470,6 +511,10 @@ impl Project {
         if self.active_chat.is_some_and(|i| i >= self.conversations.len()) {
             self.active_chat = None;
         }
+        if self.last_chat.is_some_and(|i| i >= self.conversations.len()) {
+            self.last_chat = None;
+        }
+        if self.last_chat.is_none() { self.last_chat = self.active_chat; }
         for chat in self.conversations.iter_mut() {
             for turn in &mut chat.turns {
                 if turn.pending {
@@ -521,7 +566,7 @@ impl Project {
         let used_by_recipe = self.assets.iter().enumerate()
             .filter(|(i, _)| *i != index)
             .filter_map(|(_, a)| a.recipe.as_ref())
-            .chain([&self.recipe, &self.draft])
+            .chain([&self.recipe, &self.draft, &self.home_draft])
             .chain(self.conversations.iter().map(|chat| &chat.draft))
             .any(|r| {
                 r.input.as_ref().is_some_and(|input| input.id == asset.id)
@@ -553,7 +598,7 @@ impl Project {
             .assets
             .iter()
             .filter_map(|a| a.recipe.as_ref())
-            .chain([&self.recipe, &self.draft])
+            .chain([&self.recipe, &self.draft, &self.home_draft])
             .chain(self.conversations.iter().map(|chat| &chat.draft))
         {
             ensure!(
@@ -736,5 +781,46 @@ mod chat_tests {
         loaded.save(&path)?;
         assert!(Project::load(&path)?.conversations.is_empty());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod overview_tests {
+    use super::*;
+
+    #[test]
+    fn overview_preserves_peaks_and_handles_short_or_empty_audio() {
+        assert!(peak_overview(&[], 192).is_empty());
+        assert!(peak_overview(&[0.5], 0).is_empty());
+        assert_eq!(peak_overview(&[0.1, 0.8, 0.3, 1.5], 2), vec![0.8, 1.0]);
+        assert_eq!(peak_overview(&[0.0, 0.2], 192), vec![0.0, 0.2]);
+    }
+}
+
+#[cfg(test)]
+mod home_draft_tests {
+    use super::*;
+
+    #[test]
+    fn home_submission_starts_a_distinct_chat_without_losing_drafts() {
+        let mut p = Project::default();
+        p.new_chat();
+        p.draft.prompt = "Existing chat draft".into();
+        p.leave_chat();
+        assert!(p.active_chat.is_none());
+        assert!(p.draft.prompt.is_empty());
+        p.draft.prompt = "New idea".into();
+        p.draft_manual = true;
+        p.select_chat(0);
+        assert_eq!(p.draft.prompt, "Existing chat draft");
+        p.leave_chat();
+        assert_eq!(p.draft.prompt, "New idea");
+        assert!(p.draft_manual);
+        p.start_turn("New idea".into());
+        assert_eq!(p.conversations.len(), 2);
+        assert_eq!(p.active_chat, Some(1));
+        assert_eq!(p.conversations[0].draft.prompt, "Existing chat draft");
+        assert_eq!(p.conversations[1].turns[0].request, "New idea");
+        assert!(p.home_draft.prompt.is_empty());
     }
 }

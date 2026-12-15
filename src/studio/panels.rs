@@ -19,6 +19,7 @@ fn knob(ui: &mut Ui, name: &str, value: &mut f32, range: std::ops::RangeInclusiv
 }
 impl Studio {
     pub(super) fn layout(&mut self, ctx: &Context) {
+        self.prepare_artwork(ctx);
         if !self.editor {
             self.create_ui_main(ctx);
             return;
@@ -470,45 +471,10 @@ impl Studio {
         }
         let mut remove = None;
         for i in 0..self.p.assets.len() {
-            ui.separator();
-            let a = &self.p.assets[i];
-            ui.label(RichText::new(&a.name).strong());
-            label(
-                ui,
-                &format!(
-                    "{}    /    {}",
-                    time(a.duration()),
-                    if a.recipe.is_some() {
-                        "ACE Step"
-                    } else {
-                        "Audio"
-                    }
-                ),
-            );
-            if let Some(r) = &a.recipe
-                && ui.small_button("Recall generation settings").clicked()
-            {
-                self.p.recipe = r.clone();
-                self.tab = Tab::Create
+            if ui.push_id(("editor-audio-card", i), |ui| self.music_row(ui, i, true)).inner {
+                remove = Some(i);
+                break;
             }
-            ui.horizontal_wrapped(|ui| {
-                if ui.small_button("Preview").clicked() {
-                    self.audition(self.p.assets[i].clone());
-                }
-                for (s, t) in [("New track", None), ("Insert", self.track)] {
-                    if ui.small_button(s).clicked() {
-                        let pair = self.p.place(i, self.cursor, t);
-                        self.select(pair)
-                    }
-                }
-                if ui
-                    .add_enabled(!self.busy() && self.p.can_forget(i), Button::new("Forget").small())
-                    .on_disabled_hover_text("Audio is in use by the timeline, a draft, a take, or an active task")
-                    .clicked()
-                {
-                    remove = Some(i)
-                }
-            });
         }
         if let Some(i) = remove
             && self.p.forget(i)

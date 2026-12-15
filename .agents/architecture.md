@@ -8,7 +8,8 @@
 | `src/studio.rs` | Shared Studio state, job lifecycle, playback, imports, project operations, undo and polling |
 | `src/studio/create.rs` | Compose transcript and prompt, Songs, session navigation, generation settings and player |
 | `src/studio/theme.rs`, `icons.rs` (under `src/studio/`) | Shared palette, widgets and vector glyphs |
-| `src/studio/home.rs` | Home dashboard and saved activity |
+| `src/studio/home.rs` | Centered Home composer and saved activity |
+| `src/studio/music.rs` | Shared music cards, derived waveform metadata and action routing |
 | `src/studio/panels.rs` | Editor layout, mixer, inspector and engine controls |
 | `src/studio/timeline.rs`, `roll.rs`, `artwork.rs` (under `src/studio/`) | Timeline, piano roll and local artwork |
 | `src/studio/preferences.rs` | Persistent playback monitor volume |
