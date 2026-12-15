@@ -7,21 +7,31 @@ set "BUILD_ROOT=%~dp0"
 :snapshot
 set "BUILD_COPY=%TEMP%\musithera-build-%RANDOM%-%RANDOM%.bat"
 if exist "%BUILD_COPY%" goto snapshot
-copy /y "%~f0" "%BUILD_COPY%" >nul || exit /b 1
+copy /y "%~f0" "%BUILD_COPY%" >nul
+if errorlevel 1 (
+    echo ERROR: Unable to create a temporary build script in "%TEMP%".
+    pause
+    exit /b 1
+)
 "%BUILD_COPY%" --build-worker "%BUILD_ROOT%." %*
 
 :worker
 if /i "%~nx0"=="build.bat" exit /b 2
 set "BUILD_COPY=%~f0"
+set "PAUSE_ON_ERROR=1"
+set "RUN=0"
 cd /d "%~2" || goto error
 shift
 shift
+rem Double-clicking with no arguments should update, build and launch.
+if "%~1"=="" set "RUN=1"
 set "MODE=auto"
 set "PULL=1"
 set "FLAGS="
 set "TEST=0"
-set "RUN=0"
-set "PAUSE_ON_ERROR=0"
+echo.
+echo Musithera build and update
+echo Project: "%CD%"
 set "TARGET_DIR=%CD%\target"
 set "EXE=%TARGET_DIR%\release\musithera.exe"
 
@@ -39,6 +49,8 @@ if /i "%~1"=="--offline" (
     set "RUN=1"
 ) else if /i "%~1"=="--pause" (
     set "PAUSE_ON_ERROR=1"
+) else if /i "%~1"=="--no-pause" (
+    set "PAUSE_ON_ERROR=0"
 ) else if /i "%~1"=="--help" (
     goto help
 ) else (
@@ -144,21 +156,22 @@ set "RC=0"
 goto cleanup
 
 :help
-echo Usage: build.bat [--offline ^| --online] [--no-pull] [--test] [--run] [--pause]
-echo   Default    Fast-forward main from origin, then use cached Cargo dependencies if available.
+echo Usage: build.bat [--offline ^| --online] [--no-pull] [--test] [--run] [--pause ^| --no-pause]
+echo   Default    Update main, build and launch when invoked without arguments.
 echo   --offline  Skip Git updates and use cached dependencies only.
 echo   --online   Allow Cargo network access without a cache check.
 echo   --no-pull  Build the current checkout without updating Git.
 echo   --test     Run release tests before building.
 echo   --run      Launch Musithera after a successful build.
-echo   --pause    Keep the console open if an error occurs.
+echo   --pause    Keep the console open if an error occurs. This is the default.
+echo   --no-pause Return immediately on failure for automation.
 set "RC=0"
 goto cleanup
 
 :usage_error
 echo Run build.bat --help for supported options.
 set "RC=2"
-goto cleanup
+goto report_failure
 
 :error
 set "RC=1"
