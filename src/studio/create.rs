@@ -179,6 +179,7 @@ impl Studio {
         self.preview = None;
         self.editor = editor;
         self.create.engine = false;
+        self.create.advanced_open = false;
         self.create.clear_details();
         self.grip = None;
         self.note_start = None;
