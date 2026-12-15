@@ -1,11 +1,6 @@
 use super::{panels::*, *};
 use egui::{Color32 as C, Frame as Card, *};
 
-const SURFACE: C = C::from_rgb(39, 39, 46);
-const FLOOR: C = C::from_rgb(23, 24, 32);
-const NAV: C = C::from_rgb(10, 10, 13);
-const BORDER: C = C::from_rgb(53, 54, 63);
-const ACCENT: C = C::from_rgb(29, 156, 178);
 const STARTERS: [(&str, &str); 4] = [
     (
         "Cinematic",
@@ -134,21 +129,6 @@ fn nav_button(ui: &mut Ui, text: &str, active: bool) -> bool {
         text, FontId::proportional(14.), if active || response.hovered() { TEXT } else { DIM });
     response.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
-fn creation_style(ui: &mut Ui) {
-    let v = &mut ui.style_mut().visuals;
-    v.panel_fill = FLOOR;
-    v.window_fill = FLOOR;
-    v.extreme_bg_color = NAV;
-    v.selection.bg_fill = C::from_rgb(25, 76, 88);
-    v.selection.stroke = Stroke::new(1_f32, ACCENT);
-    v.widgets.inactive.weak_bg_fill = SURFACE;
-    v.widgets.hovered.weak_bg_fill = C::from_rgb(52, 54, 64);
-    v.widgets.active.weak_bg_fill = C::from_rgb(29, 80, 95);
-    for widget in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-        widget.bg_stroke = Stroke::NONE;
-        widget.corner_radius = CornerRadius::same(7);
-    }
-}
 fn settings(ui: &mut Ui, r: &mut Recipe) {
     ui.separator();
     ui.horizontal_wrapped(|ui| {
@@ -194,6 +174,7 @@ fn settings(ui: &mut Ui, r: &mut Recipe) {
 }
 impl Studio {
     pub(super) fn workspace(&mut self, editor: bool) {
+        if self.editor == editor || self.rec.is_some() { return; }
         self.playback = None;
         self.preview = None;
         self.editor = editor;
@@ -285,14 +266,10 @@ impl Studio {
         if self.create.art.is_empty() {
             self.create.art = artwork::textures(ctx);
         }
-        SidePanel::left("creation-navigation")
-            .exact_width(196.)
-            .resizable(false)
-            .frame(Card::new().fill(NAV).inner_margin(12))
-            .show(ctx, |ui| { creation_style(ui); self.creation_nav(ui); });
+        self.navigation_panel(ctx);
         TopBottomPanel::bottom("creation-player")
             .frame(Card::new().fill(FLOOR).stroke(Stroke::new(1_f32, BORDER)).inner_margin(Margin::symmetric(12, 9)))
-            .show(ctx, |ui| { creation_style(ui); self.player_ui(ui); });
+            .show(ctx, |ui| self.player_ui(ui));
         if self.create.songs
             && let Some(i) = self.create.details.filter(|&i| self.p.assets.get(i).is_some_and(|a| a.recipe.is_some()))
         {
@@ -301,12 +278,11 @@ impl Studio {
                 .width_range(220.0..=310.0)
                 .resizable(true)
                 .frame(Card::new().fill(FLOOR).inner_margin(14))
-                .show(ctx, |ui| { creation_style(ui); self.take_details(ui, i); });
+                .show(ctx, |ui| self.take_details(ui, i));
         }
         CentralPanel::default()
             .frame(Card::new().fill(FLOOR).inner_margin(18).outer_margin(Margin::symmetric(5, 4)).corner_radius(10))
             .show(ctx, |ui| {
-                creation_style(ui);
                 if self.create.songs {
                     self.songs_page(ui);
                 } else {
@@ -328,8 +304,7 @@ impl Studio {
                 .collapsible(false).default_width(470.).max_width(560.)
                 .vscroll(true)
                 .show(ctx, |ui| {
-                    creation_style(ui);
-                    ui.add_enabled_ui(!self.busy(), |ui| {
+                        ui.add_enabled_ui(!self.busy(), |ui| {
                         if ui.selectable_label(!self.create.manual, "AI creation").clicked() {
                             self.create.manual = false;
                             self.p.draft.mode = "text2music".into();
@@ -350,6 +325,7 @@ impl Studio {
         }
     }
     fn new_creation(&mut self) {
+        self.workspace(false);
         self.p.draft = Recipe::default();
         self.create.manual = false;
         self.create.settings = false;
@@ -359,23 +335,36 @@ impl Studio {
         self.create.scroll_top = true;
         self.info("Ready");
     }
+    pub(super) fn navigation_panel(&mut self, ctx: &Context) {
+        SidePanel::left("creation-navigation").exact_width(196.)
+            .resizable(false).frame(Card::new().fill(NAV).inner_margin(12))
+            .show(ctx, |ui| self.creation_nav(ui));
+    }
     fn creation_nav(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.colored_label(ACCENT, RichText::new("▶").size(21.));
             ui.label(RichText::new("Musithera").size(21.).strong());
         });
         ui.add_space(14.);
-        if ui.add_enabled(!self.busy(),
+        if ui.add_enabled(!self.busy() && self.rec.is_none(),
             Button::new(RichText::new("New session   +").strong().color(C::WHITE))
                 .min_size(vec2(ui.available_width(), 36.)).fill(ACCENT).stroke(Stroke::NONE).corner_radius(7)).clicked()
         {
             self.new_creation();
         }
         ui.add_space(8.);
-        if nav_button(ui, "＋  Compose", !self.create.songs) { self.create.songs = false; }
-        if nav_button(ui, "♪   Songs", self.create.songs) { self.create.songs = true; }
-        if nav_button(ui, "▤   Editor", false) { self.workspace(true); }
-        ui.add_enabled_ui(!self.busy(), |ui| {
+        ui.add_enabled_ui(self.rec.is_none(), |ui| {
+            if nav_button(ui, "＋  Compose", !self.editor && !self.create.songs) {
+                self.workspace(false);
+                self.create.songs = false;
+            }
+            if nav_button(ui, "♪   Songs", !self.editor && self.create.songs) {
+                self.workspace(false);
+                self.create.songs = true;
+            }
+            if nav_button(ui, "▤   Editor", self.editor) { self.workspace(true); }
+        });
+        ui.add_enabled_ui(!self.busy() && self.rec.is_none(), |ui| {
             ui.menu_button("Project", |ui| {
                 if ui.button("New project").clicked() && self.switch_ok() {
                     self.apply(Output::Opened(Box::default(), None));
@@ -414,7 +403,7 @@ impl Studio {
             .frame(Card::new().fill(NAV).inner_margin(Margin::symmetric(0, 8)))
             .show_inside(ui, |ui| {
                 if ui.button(if self.ready { "ACE Step 1.5 · Local" } else { "Set up engine" }).clicked() {
-                    self.create.engine = true;
+                    if self.editor { self.tab = Tab::Engine; } else { self.create.engine = true; }
                 }
                 if self.dirty { ui.colored_label(DIM, "Unsaved project"); }
                 ui.add(Label::new(RichText::new(&self.status).size(11.).color(if self.error { CORAL } else { DIM })).truncate()).on_hover_text(&self.status);
@@ -424,12 +413,13 @@ impl Studio {
             for (root, latest) in recent {
                 let a = &self.p.assets[root];
                 let name = short(&a.name, 25);
-                if ui.add_enabled(!self.busy(),
-                    Button::new(RichText::new(name).color(if active == Some(root) && !self.create.songs { TEXT } else { DIM }))
+                if ui.add_enabled(!self.busy() && self.rec.is_none(),
+                    Button::new(RichText::new(name).color(if active == Some(root) && !self.editor && !self.create.songs { TEXT } else { DIM }))
                         .min_size(vec2(ui.available_width(), 30.))
-                        .fill(if active == Some(root) && !self.create.songs { SURFACE } else { C::TRANSPARENT })
+                        .fill(if active == Some(root) && !self.editor && !self.create.songs { SURFACE } else { C::TRANSPARENT })
                         .stroke(Stroke::NONE).corner_radius(6)).clicked()
                 {
+                    self.workspace(false);
                     self.reuse(latest, "Refine");
                 }
             }
