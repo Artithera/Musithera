@@ -216,6 +216,7 @@ fn create_draft_and_history_survive_session_round_trip() -> Result<()> {
     let mut p = fixture();
     let source = p.assets[0].id.clone();
     p.draft.prompt = "Ambient piano".into();
+    p.draft.title = "Midnight".into();
     p.draft.bpm = 92;
     p.draft.input = Some(Box::new(AudioInput {
         id: source.clone(),
