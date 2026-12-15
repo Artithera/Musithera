@@ -25,7 +25,7 @@ pub(super) fn tint(t: usize) -> C {
 }
 pub(super) fn style(ctx: &Context) {
     let mut v = Visuals::dark();
-    v.panel_fill = FLOOR;
+    v.panel_fill = NAV;
     v.window_fill = FLOOR;
     v.extreme_bg_color = NAV;
     v.override_text_color = Some(TEXT);
@@ -618,10 +618,10 @@ impl Studio {
             ui.separator();
             if ui.add_enabled(!self.undo.is_empty(), Button::new("Undo")).clicked() { self.history(false); }
             if ui.add_enabled(!self.redo.is_empty(), Button::new("Redo")).clicked() { self.history(true); }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().slider_width = 94.;
-                self.volume_ui(ui);
+            ui.horizontal(|ui| {
                 label(ui, "Volume");
+                ui.spacing_mut().slider_width = 80.;
+                self.volume_ui(ui);
             });
         });
     }
