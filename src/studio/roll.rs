@@ -4,12 +4,8 @@ use egui::{Frame as BoxFrame, *};
 
 impl Studio {
     pub(super) fn piano_roll(&mut self, ui: &mut Ui) {
-        BoxFrame::new().inner_margin(12).show(ui, |ui| {
+        BoxFrame::new().fill(WELL).corner_radius(8).inner_margin(10).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Arrangement").clicked() {
-                    self.roll = false
-                }
-                ui.separator();
                 ui.add(
                     DragValue::new(&mut self.octave)
                         .range(1..=7)
@@ -73,6 +69,7 @@ impl Studio {
                     Sense::click_and_drag(),
                 );
                 let p = ui.painter_at(rect);
+                p.rect_filled(rect, 8, WELL);
                 let origin = rect.min + vec2(key_width, 23.);
                 let x = |step: u16| origin.x + step as f32 * width;
                 let y = |key: u8| origin.y + (base + 23 - key) as f32 * height;
@@ -82,7 +79,8 @@ impl Studio {
                         pos2(rect.left(), y(k)),
                         vec2(rect.width(), height - 1.),
                     );
-                    p.rect_filled(row, 0, if b { WELL } else { PANEL });
+                    p.rect_filled(row, 0, if b { WELL } else { FLOOR });
+                    p.rect_filled(row.with_max_x(row.left() + key_width - 2.), 3, if b { NAV } else { SURFACE });
                     let name = [
                         "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
                     ][(k % 12) as usize];
@@ -110,7 +108,7 @@ impl Studio {
                         Stroke::new(
                             1_f32,
                             if step % 16 == 0 {
-                                DIM
+                                BORDER
                             } else if step % 4 == 0 {
                                 LINE
                             } else {
@@ -132,8 +130,8 @@ impl Studio {
                                 pos2(x(n.start), y(n.key)),
                                 vec2(x(n.end) - x(n.start) - 1., height - 1.),
                             ),
-                            3,
-                            MINT.gamma_multiply(0.4 + n.velocity as f32 / 210.),
+                            5,
+                            ACCENT.gamma_multiply(0.5 + n.velocity as f32 / 254.),
                         );
                     }
                 }
@@ -171,8 +169,8 @@ impl Studio {
                                 pos2(x(start), y(k)),
                                 vec2(x(end) - x(start), height - 1.),
                             ),
-                            3,
-                            MINT,
+                            5,
+                            ACCENT,
                         );
                         if r.drag_stopped() {
                             self.p.sketch.put(Note {
