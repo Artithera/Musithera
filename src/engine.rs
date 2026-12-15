@@ -122,7 +122,7 @@ pub fn generate(
         "vocal_language":r.language,"keyscale":r.key,"duration":duration,"seed":r.seed,
         "inference_steps":r.steps,"shift":r.shift,"audio_cover_strength":r.strength,
         "repainting_start":range[0],"repainting_end":range[1],"repaint_strength":r.strength,
-        "takes":r.takes,"cpu":cpu
+        "takes":r.takes,"cpu":cpu,"auto_plan":r.auto_plan,"timesignature":r.timesignature
     });
     fs::write(dir.join("request.json"), serde_json::to_vec(&payload)?)?;
     let log = dir.join("engine.log");
@@ -175,10 +175,21 @@ pub fn generate(
         if let Ok(n) = fs::read_to_string(dir.join("progress"))
             && n != take
         {
-            progress(format!("Rendering take {n} of {}", r.takes));
+            progress(if n.parse::<u32>().is_ok() { format!("Rendering take {n} of {}", r.takes) } else { n.clone() });
             take = n;
         }
         thread::sleep(Duration::from_millis(200));
+    }
+    if r.auto_plan && r.mode == "text2music" {
+        let plan: serde_json::Value = serde_json::from_slice(&fs::read(dir.join("plan.json"))?)?;
+        r.prompt = plan["caption"].as_str().context("Missing planned caption")?.to_owned();
+        r.lyrics = plan["lyrics"].as_str().unwrap_or_default().to_owned();
+        r.instrumental = plan["instrumental"].as_bool().unwrap_or(true);
+        r.bpm = plan["bpm"].as_u64().unwrap_or(120).clamp(30, 300) as u32;
+        r.duration = plan["duration"].as_f64().unwrap_or(30.).clamp(10., 240.).round() as u32;
+        r.key = plan["keyscale"].as_str().unwrap_or_default().to_owned();
+        r.language = plan["vocal_language"].as_str().unwrap_or("unknown").to_owned();
+        r.timesignature = plan["timesignature"].as_str().unwrap_or_default().to_owned();
     }
     let count = r.takes;
     r.takes = 1;
