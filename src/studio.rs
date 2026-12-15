@@ -476,15 +476,15 @@ impl Studio {
                     self.create.favorites = false;
                     self.create.reveal = true;
                     self.create.select_new_take(first);
-                    if !self.create.manual
-                        && self.p.assets[first].recipe.as_ref().is_some_and(|r| {
-                            r.auto_plan && r.request == self.p.draft.prompt && r.parent == self.p.draft.parent
-                        })
-                    {
+                    if self.p.assets[first].recipe.as_ref().is_some_and(|r| {
+                        r.request == self.p.draft.prompt && r.parent == self.p.draft.parent
+                    }) {
                         self.p.draft.parent = Some(self.p.assets[first].id.clone());
-                        self.p.draft.prompt.clear();
-                        self.p.draft.title.clear();
-                        self.p.draft.random = true;
+                        if !self.create.manual {
+                            self.p.draft.prompt.clear();
+                            self.p.draft.title.clear();
+                            self.p.draft.random = true;
+                        }
                     }
                     self.info(if count == 1 {
                         "Take ready in Create"
