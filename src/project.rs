@@ -346,6 +346,33 @@ impl Project {
         self.assets.push(a);
         self.place(self.assets.len() - 1, at, None)
     }
+    pub fn can_forget(&self, index: usize) -> bool {
+        let Some(asset) = self.assets.get(index) else {
+            return false;
+        };
+        let used_by_clip = self.tracks.iter().flat_map(|t| &t.clips).any(|c| c.asset == index);
+        let used_by_recipe = self.assets.iter().enumerate()
+            .filter(|(i, _)| *i != index)
+            .filter_map(|(_, a)| a.recipe.as_ref())
+            .chain([&self.recipe, &self.draft])
+            .any(|r| {
+                r.input.as_ref().is_some_and(|input| input.id == asset.id)
+                    || r.parent.as_ref() == Some(&asset.id)
+            });
+        !used_by_clip && !used_by_recipe
+    }
+    pub fn forget(&mut self, index: usize) -> bool {
+        if !self.can_forget(index) {
+            return false;
+        }
+        self.assets.remove(index);
+        for c in self.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+            if c.asset > index {
+                c.asset -= 1;
+            }
+        }
+        true
+    }
     pub fn validate(&self) -> Result<()> {
         self.sketch.validate()?;
         for r in self
@@ -479,6 +506,7 @@ impl PartialEq for Asset {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.sound, &other.sound)
             && self.name == other.name
+            && self.recipe == other.recipe
             && self.favorite == other.favorite
     }
 }
