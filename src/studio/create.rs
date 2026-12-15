@@ -368,6 +368,13 @@ impl Studio {
             if let Some(a) = parent {
                 ui.label(RichText::new("Continue creating").size(19.).strong());
                 ui.colored_label(DIM, format!("Based on {}", short(&a.name, 40)));
+                if let Some(r) = &a.recipe {
+                    if !r.request.is_empty() {
+                        label(ui, "PREVIOUS REQUEST");
+                        ui.label(short(&r.request, 180));
+                    }
+                    ui.colored_label(ACCENT, "Tell the AI what to change next.");
+                }
                 if ui.small_button("Start a new song").clicked() {
                     self.p.draft = Recipe::default();
                 }
@@ -379,7 +386,7 @@ impl Studio {
                 .id_salt("conversation-prompt")
                 .desired_width(f32::INFINITY).desired_rows(7)
                 .char_limit(4000).margin(10)
-                .hint_text("Make a nostalgic electronic song with a warm melody and a powerful ending…"));
+                .hint_text(if self.p.draft.parent.is_some() { "Make it more energetic, add a guitar solo, change the mood…" } else { "Make a nostalgic electronic song with a warm melody and a powerful ending…" }));
             if std::mem::take(&mut self.create.focus) {
                 response.request_focus();
             }
