@@ -288,6 +288,7 @@ impl Studio {
         let mut p = self.p.clone();
         let root = self.root.clone();
         let editor = self.editor;
+        if editor { p.recipe.auto_plan = false; }
         let clip = if editor {
             if p.recipe.mode == "text2music" {
                 None
@@ -296,6 +297,17 @@ impl Studio {
             }
         } else {
             p.recipe = p.draft.clone();
+            p.recipe.auto_plan = !self.create.manual && p.recipe.mode == "text2music";
+            p.recipe.request = p.recipe.prompt.clone();
+            if p.recipe.auto_plan && !p.recipe.prompt.trim().is_empty() {
+                if let Some(parent) = p.recipe.parent.as_ref().and_then(|id| p.assets.iter().find(|a| &a.id == id))
+                    && let Some(previous) = &parent.recipe
+                {
+                    let prior: String = previous.prompt.chars().take(1600).collect();
+                    let lyrics: String = previous.lyrics.chars().take(800).collect();
+                    p.recipe.prompt = format!("Previous song: {prior}. Previous lyrics: {lyrics}. New request: {}. Preserve the previous musical direction except where the new request changes it.", p.recipe.request);
+                }
+            }
             p.region = p.recipe.marked.unwrap_or([0., 10.]);
             match p
                 .recipe
