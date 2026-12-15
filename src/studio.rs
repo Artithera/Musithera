@@ -89,6 +89,7 @@ pub struct Studio {
     preview: Option<(Playback, f64, String, String)>,
     rec: Option<Recorder>,
     meter: f32,
+    monitor_volume: u32,
     job: Option<Job>,
     status: String,
     error: bool,
@@ -143,6 +144,7 @@ impl Studio {
             preview: None,
             rec: None,
             meter: 0.,
+            monitor_volume: 100,
             job: None,
             status: "Ready".into(),
             error: false,
@@ -204,7 +206,10 @@ impl Studio {
             self.cursor = 0.
         }
         match Playback::play(&self.p, self.cursor, self.repeat) {
-            Ok(b) => self.playback = Some(b),
+            Ok(b) => {
+                b.set_volume(self.monitor_volume);
+                self.playback = Some(b);
+            }
             Err(e) => self.fail(format!("{e:#}")),
         }
     }
@@ -220,8 +225,17 @@ impl Studio {
         let id = a.id.clone();
         session.add(a, 0.);
         match Playback::play(&session, start, false) {
-            Ok(b) => self.preview = Some((b, session.length(), name, id)),
+            Ok(b) => {
+                b.set_volume(self.monitor_volume);
+                self.preview = Some((b, session.length(), name, id));
+            }
             Err(e) => self.fail(format!("{e:#}")),
+        }
+    }
+    fn volume_ui(&mut self, ui: &mut egui::Ui) {
+        if ui.add(egui::Slider::new(&mut self.monitor_volume, 0..=100).suffix("%").show_value(true)).on_hover_text("Playback volume only; does not affect exports").changed() {
+            if let Some(b) = &self.playback { b.set_volume(self.monitor_volume); }
+            if let Some((b, ..)) = &self.preview { b.set_volume(self.monitor_volume); }
         }
     }
     fn record(&mut self) {
