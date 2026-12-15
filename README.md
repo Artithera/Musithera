@@ -1,10 +1,21 @@
-# Musithera
+<div align="center">
+<h3>Musithera</h3>
 
+![Rust](https://img.shields.io/badge/Rust-18181b?style=flat-square&logo=rust&logoColor=white)
+![Windows](https://img.shields.io/badge/Windows-18181b?style=flat-square&logo=windows&logoColor=white)
+
+![Local AI](https://img.shields.io/badge/AI-Local-7c3aed?style=flat-square)
+![CUDA](https://img.shields.io/badge/CUDA-76B900?style=flat-square&logo=nvidia&logoColor=white)
+![ACE Step](https://img.shields.io/badge/ACE_Step-1.5-7c3aed?style=flat-square)
+
+Musithera is a native Windows AI music creation application written in Rust. Describe a song, generate it locally, refine it through conversation, and edit or arrange the resulting audio in the integrated workstation. The application does not require an account, web server or API key.
+
+</div>
+
+<hr>
 <img width="1920" height="1009" alt="Musithera_SCCjikooEn" src="https://github.com/user-attachments/assets/15e69c9d-9970-455d-8a70-29f04a5711de" />
 
 https://github.com/user-attachments/assets/e16d2110-e30e-46d5-9d5a-09f461762d3d
-
-Musithera is a native Windows AI music creation application written in Rust. Describe a song, generate it locally, refine it through conversation, and edit or arrange the resulting audio in the integrated workstation. The application does not require an account, web server or API key.
 
 ## Workspaces
 
