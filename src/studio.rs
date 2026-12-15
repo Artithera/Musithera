@@ -652,7 +652,7 @@ impl Studio {
                 (true, Key::Z) => self.history(shift),
                 (true, Key::Y) => self.history(true),
                 (false, Key::Space) if self.editor => self.toggle(),
-                (false, Key::Space) => self.preview = None,
+                (false, Key::Space) => self.toggle_creation_player(),
                 (false, Key::Home) if self.editor => {
                     self.seek(0.);
                     self.view = 0.
