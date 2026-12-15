@@ -297,7 +297,8 @@ impl Studio {
             }
         } else {
             p.recipe = p.draft.clone();
-            p.recipe.auto_plan = !self.create.manual && p.recipe.mode == "text2music";
+            if !self.create.manual { p.recipe.mode = "text2music".into(); }
+            p.recipe.auto_plan = !self.create.manual;
             p.recipe.request = p.recipe.prompt.clone();
             if p.recipe.auto_plan && !p.recipe.prompt.trim().is_empty() {
                 if let Some(parent) = p.recipe.parent.as_ref().and_then(|id| p.assets.iter().find(|a| &a.id == id))
