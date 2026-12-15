@@ -20,6 +20,7 @@ use std::{
 mod artwork;
 mod create;
 mod panels;
+mod preferences;
 mod roll;
 mod timeline;
 #[derive(Clone, Copy, PartialEq)]
@@ -144,7 +145,7 @@ impl Studio {
             preview: None,
             rec: None,
             meter: 0.,
-            monitor_volume: 100,
+            monitor_volume: preferences::load_volume(&engine::home()),
             job: None,
             status: "Ready".into(),
             error: false,
@@ -233,9 +234,21 @@ impl Studio {
         }
     }
     fn volume_ui(&mut self, ui: &mut egui::Ui) {
-        if ui.add(egui::Slider::new(&mut self.monitor_volume, 0..=100).suffix("%").show_value(true)).on_hover_text("Playback volume only; does not affect exports").changed() {
-            if let Some(b) = &self.playback { b.set_volume(self.monitor_volume); }
-            if let Some((b, ..)) = &self.preview { b.set_volume(self.monitor_volume); }
+        let response = ui
+            .add(egui::Slider::new(&mut self.monitor_volume, 0..=100).suffix("%").show_value(true))
+            .on_hover_text("Playback volume only; does not affect exports");
+        if response.changed() {
+            if let Some(b) = &self.playback {
+                b.set_volume(self.monitor_volume);
+            }
+            if let Some((b, ..)) = &self.preview {
+                b.set_volume(self.monitor_volume);
+            }
+        }
+        if (response.changed() && !response.dragged()) || response.drag_stopped() {
+            if let Err(e) = preferences::save_volume(&engine::home(), self.monitor_volume) {
+                self.fail(format!("Could not save playback volume: {e:#}"));
+            }
         }
     }
     fn record(&mut self) {
