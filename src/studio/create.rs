@@ -39,6 +39,13 @@ pub(super) struct CreateView {
     scroll_top: bool,
 }
 impl CreateView {
+    pub(super) fn select_new_take(&mut self, i: usize) {
+        self.details = Some(i);
+        if self.playing.is_none() {
+            self.playing = Some(i);
+            self.position = 0.;
+        }
+    }
     pub(super) fn clear_details(&mut self) {
         self.details = None;
         self.playing = None;
@@ -370,6 +377,9 @@ impl Studio {
             }
         });
         ui.add_space(8.);
+        label(ui, "TITLE");
+        ui.add(TextEdit::singleline(&mut r.title).desired_width(f32::INFINITY)
+            .char_limit(80).hint_text("Optional song title"));
         ui.checkbox(&mut r.instrumental, "Instrumental");
         if !r.instrumental {
             label(ui, "LYRICS");
@@ -590,7 +600,8 @@ impl Studio {
     }
     fn cover_art(&self, ui: &mut Ui, i: usize, side: f32) -> Response {
         let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::click());
-        let id = self.create.art[1 + i % 4].id();
+        let art = self.p.assets[i].id.bytes().fold(0usize, |acc, b| acc.wrapping_add(b as usize)) % 4;
+        let id = self.create.art[1 + art].id();
         // Crop the landscape texture to a square rather than stretching it.
         ui.painter().image(id, rect, Rect::from_min_max(pos2(0.195, 0.), pos2(0.805, 1.)), C::WHITE);
         response.on_hover_cursor(CursorIcon::PointingHand)
@@ -627,7 +638,7 @@ impl Studio {
                                 Button::new(RichText::new(&title).strong().color(if active { ACCENT } else { TEXT }))
                                     .frame(false)).clicked()
                             {
-                                self.create.details = Some(i);
+                                self.create.select_new_take(i);
                             }
                             label(ui, &duration[..5]);
                         });
@@ -737,6 +748,12 @@ impl Studio {
             }
             if let Some(range) = r.marked {
                 ui.label(format!("Repainted {:.2}–{:.2} s", range[0], range[1]));
+            }
+            if let Some(parent) = &r.parent
+                && let Some(a) = self.p.assets.iter().find(|a| &a.id == parent)
+            {
+                label(ui, "DERIVED FROM");
+                ui.label(&a.name);
             }
         });
     }
