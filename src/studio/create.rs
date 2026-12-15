@@ -36,6 +36,9 @@ pub(super) struct CreateView {
     scroll_top: bool,
 }
 impl CreateView {
+    pub(super) fn clear_details(&mut self) {
+        self.details = None;
+    }
     pub(super) fn reset(&mut self) {
         *self = Self {
             art: std::mem::take(&mut self.art),
@@ -145,6 +148,7 @@ impl Studio {
         self.preview = None;
         self.editor = editor;
         self.create.engine = false;
+        self.create.clear_details();
         self.grip = None;
         self.note_start = None;
     }
@@ -561,7 +565,7 @@ impl Studio {
     }
     fn history_ui(&mut self, ui: &mut Ui, count: usize) {
         let title = ui
-            .horizontal(|ui| {
+            .horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Generation history").size(20.).strong());
                 label(ui, &count.to_string());
                 if count > 0 {
@@ -698,7 +702,7 @@ impl Studio {
                             self.audition(self.p.assets[i].clone())
                         }
                     }
-                    let text_width = (ui.available_width() - 505.).clamp(205., 450.);
+                    let text_width = ui.available_width().max(1.);
                     let (rect, info) =
                         ui.allocate_exact_size(vec2(text_width, 52.), Sense::click());
                     let painter = ui.painter_at(rect);
@@ -723,11 +727,13 @@ impl Studio {
                     {
                         self.create.details = (!selected).then_some(i)
                     }
-                    let width = (ui.available_width() - 354.).max(92.);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let width = (ui.available_width() - 390.).clamp(100., 360.);
                     let (wave, seek) = ui.allocate_exact_size(vec2(width, 43.), Sense::click());
                     if ui.is_rect_visible(wave) {
                         let peaks = &self.p.assets[i].sound.peaks;
-                        let bars = (width / 3.) as usize;
+                        let bars = ((width / 3.) as usize).min(peaks.len());
                         let progress = (playing.unwrap_or(0.) / dur) as f32;
                         for j in 0..bars {
                             let start = j * peaks.len() / bars;
@@ -740,7 +746,7 @@ impl Studio {
                             } else {
                                 DIM
                             };
-                            let x = wave.left() + j as f32 * 3.;
+                            let x = wave.left() + (j as f32 + 0.5) * width / bars as f32;
                             ui.painter().vline(
                                 x,
                                 wave.center().y - h..=wave.center().y + h,
@@ -754,60 +760,58 @@ impl Studio {
                         let start = ((pt.x - wave.left()) / width).clamp(0., 0.999) as f64 * dur;
                         self.listen(self.p.assets[i].clone(), start)
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.menu_button("More", |ui| {
-                            if ui.button("Reuse prompt and seed").clicked() {
-                                self.reuse(i, "Reuse");
-                                ui.close_menu()
-                            }
-                            if ui.button("Use as reference").clicked() {
-                                self.reuse(i, "Reference");
-                                ui.close_menu()
-                            }
-                            if ui.button("Repaint a passage").clicked() {
-                                self.reuse(i, "Repaint");
-                                ui.close_menu()
-                            }
-                            if ui
-                                .add_enabled(!self.busy(), Button::new("Save WAV…"))
-                                .clicked()
-                            {
-                                ui.close_menu();
-                                self.download(i)
-                            }
-                        });
-                        if ui
-                            .button(RichText::new("Add to editor").color(MINT))
-                            .clicked()
-                        {
-                            self.edit_take(i)
+                    ui.menu_button("More", |ui| {
+                        if ui.button("Reuse prompt and seed").clicked() {
+                            self.reuse(i, "Reuse");
+                            ui.close_menu()
                         }
-                        if ui.button("Remix").clicked() {
-                            self.reuse(i, "Remix")
+                        if ui.button("Use as reference").clicked() {
+                            self.reuse(i, "Reference");
+                            ui.close_menu()
+                        }
+                        if ui.button("Repaint a passage").clicked() {
+                            self.reuse(i, "Repaint");
+                            ui.close_menu()
                         }
                         if ui
-                            .button("Refine")
-                            .on_hover_text("Reuse this prompt and source with a new seed")
+                            .add_enabled(!self.busy(), Button::new("Save WAV…"))
                             .clicked()
                         {
-                            self.reuse(i, "Refine")
-                        }
-                        let favorite = &mut self.p.assets[i].favorite;
-                        if ui
-                            .selectable_label(
-                                *favorite,
-                                RichText::new("★").size(18.).color(if *favorite {
-                                    MINT
-                                } else {
-                                    DIM
-                                }),
-                            )
-                            .on_hover_text("Favorite")
-                            .clicked()
-                        {
-                            *favorite = !*favorite
+                            ui.close_menu();
+                            self.download(i)
                         }
                     });
+                    if ui
+                        .button(RichText::new("Add to editor").color(MINT))
+                        .clicked()
+                    {
+                        self.edit_take(i)
+                    }
+                    if ui.button("Remix").clicked() {
+                        self.reuse(i, "Remix")
+                    }
+                    if ui
+                        .button("Refine")
+                        .on_hover_text("Reuse this prompt and source with a new seed")
+                        .clicked()
+                    {
+                        self.reuse(i, "Refine")
+                    }
+                    let favorite = &mut self.p.assets[i].favorite;
+                    if ui
+                        .selectable_label(
+                            *favorite,
+                            RichText::new("★").size(18.).color(if *favorite {
+                                MINT
+                            } else {
+                                DIM
+                            }),
+                        )
+                        .on_hover_text("Favorite")
+                        .clicked()
+                    {
+                        *favorite = !*favorite
+                    }
                 });
                 if selected {
                     let r = self.p.assets[i].recipe.as_ref().unwrap();
