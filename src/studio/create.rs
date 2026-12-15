@@ -621,7 +621,7 @@ impl Studio {
         let playing = active && self.preview.as_ref().is_some_and(|(_, _, _, id)| *id == a.id);
         Card::new()
             .fill(if selected { SURFACE } else { FLOOR })
-            .stroke(Stroke::new(1., if selected { BORDER } else { C::TRANSPARENT }))
+            .stroke(Stroke::new(1_f32, if selected { BORDER } else { C::TRANSPARENT }))
             .corner_radius(6)
             .inner_margin(8)
             .show(ui, |ui| {
