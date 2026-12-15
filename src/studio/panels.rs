@@ -99,8 +99,8 @@ impl Studio {
         TopBottomPanel::top("header")
             .frame(
                 BoxFrame::new()
-                    .fill(PANEL)
-                    .inner_margin(Margin::symmetric(18, 10)),
+                    .fill(if self.editor { PANEL } else { C::from_rgb(19, 19, 21) })
+                    .inner_margin(Margin::symmetric(14, 7)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -246,7 +246,7 @@ impl Studio {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if let Some((b, _, name, ..)) = &self.preview {
+                    if self.editor && let Some((b, _, name, ..)) = &self.preview {
                         ui.colored_label(
                             MINT,
                             format!(
