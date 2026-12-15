@@ -1,13 +1,19 @@
 use super::*;
 use egui::{Color32 as C, Frame as BoxFrame, *};
 
-pub(super) const BG: C = C::from_rgb(16, 18, 24);
-pub(super) const PANEL: C = C::from_rgb(24, 27, 35);
-pub(super) const WELL: C = C::from_rgb(15, 17, 23);
-pub(super) const LINE: C = C::from_rgb(47, 52, 66);
-pub(super) const MINT: C = C::from_rgb(102, 232, 199);
-pub(super) const TEXT: C = C::from_rgb(233, 236, 244);
-pub(super) const DIM: C = C::from_rgb(152, 161, 183);
+// Shared visual tokens for Compose, Songs and the editor.
+pub(super) const NAV: C = C::from_rgb(10, 10, 13);
+pub(super) const FLOOR: C = C::from_rgb(23, 24, 32);
+pub(super) const SURFACE: C = C::from_rgb(39, 39, 46);
+pub(super) const BORDER: C = C::from_rgb(53, 54, 63);
+pub(super) const ACCENT: C = C::from_rgb(29, 156, 178);
+pub(super) const BG: C = FLOOR;
+pub(super) const PANEL: C = SURFACE;
+pub(super) const WELL: C = C::from_rgb(18, 19, 25);
+pub(super) const LINE: C = BORDER;
+pub(super) const MINT: C = ACCENT;
+pub(super) const TEXT: C = C::from_rgb(239, 240, 245);
+pub(super) const DIM: C = C::from_rgb(156, 157, 170);
 pub(super) const CORAL: C = C::from_rgb(255, 126, 126);
 pub(super) fn tint(t: usize) -> C {
     [
@@ -21,13 +27,13 @@ pub(super) fn tint(t: usize) -> C {
 }
 pub(super) fn style(ctx: &Context) {
     let mut v = Visuals::dark();
-    v.panel_fill = PANEL;
-    v.window_fill = PANEL;
-    v.extreme_bg_color = WELL;
+    v.panel_fill = FLOOR;
+    v.window_fill = FLOOR;
+    v.extreme_bg_color = NAV;
     v.override_text_color = Some(TEXT);
-    v.selection.bg_fill = C::from_rgb(37, 86, 79);
-    v.selection.stroke = Stroke::new(1_f32, MINT);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, LINE);
+    v.selection.bg_fill = C::from_rgb(25, 76, 88);
+    v.selection.stroke = Stroke::new(1_f32, ACCENT);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, BORDER);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1_f32, DIM);
     for w in [
         &mut v.widgets.inactive,
@@ -35,24 +41,27 @@ pub(super) fn style(ctx: &Context) {
         &mut v.widgets.active,
         &mut v.widgets.open,
     ] {
-        w.corner_radius = CornerRadius::same(6);
-        w.bg_stroke = Stroke::new(1_f32, LINE);
+        w.corner_radius = CornerRadius::same(7);
+        w.bg_stroke = Stroke::NONE;
     }
-    v.widgets.inactive.weak_bg_fill = C::from_rgb(38, 42, 54);
-    v.widgets.hovered.weak_bg_fill = C::from_rgb(55, 62, 76);
-    v.widgets.active.weak_bg_fill = C::from_rgb(45, 91, 85);
+    v.widgets.inactive.weak_bg_fill = SURFACE;
+    v.widgets.hovered.weak_bg_fill = C::from_rgb(52, 54, 64);
+    v.widgets.active.weak_bg_fill = C::from_rgb(29, 80, 95);
+    v.widgets.open.weak_bg_fill = SURFACE;
     v.slider_trailing_fill = true;
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
-        s.spacing.item_spacing = vec2(7., 8.);
+        s.spacing.item_spacing = vec2(8., 9.);
         s.spacing.button_padding = vec2(10., 6.);
         s.spacing.interact_size = vec2(36., 26.);
         s.spacing.slider_width = 114.;
-        s.text_styles
-            .insert(TextStyle::Body, FontId::proportional(14.));
-        s.text_styles
-            .insert(TextStyle::Button, FontId::proportional(13.));
+        s.text_styles.insert(TextStyle::Body, FontId::proportional(14.));
+        s.text_styles.insert(TextStyle::Button, FontId::proportional(13.));
     });
+}
+pub(super) fn card() -> BoxFrame {
+    BoxFrame::new().fill(FLOOR).corner_radius(10)
+        .outer_margin(Margin::symmetric(4, 4)).inner_margin(12)
 }
 pub(super) fn label(ui: &mut Ui, s: &str) {
     ui.label(RichText::new(s).size(12.).color(DIM).strong());
@@ -60,26 +69,16 @@ pub(super) fn label(ui: &mut Ui, s: &str) {
 pub(super) fn primary(ui: &mut Ui, text: &str, size: Vec2) -> bool {
     ui.add_sized(
         size,
-        Button::new(RichText::new(text).strong().size(14.).color(BG))
-            .fill(MINT)
-            .corner_radius(7),
+        Button::new(RichText::new(text).strong().size(14.).color(C::WHITE))
+            .fill(ACCENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(8),
     )
     .clicked()
 }
 pub(super) fn time(sec: f64) -> String {
     let ms = (sec * 1000.).round() as usize;
     format!("{:02}:{:02}.{:03}", ms / 60000, ms / 1000 % 60, ms % 1000)
-}
-fn logo(ui: &mut Ui) {
-    let (r, _) = ui.allocate_exact_size(vec2(30., 30.), Sense::hover());
-    for (i, h) in [3., 8., 12., 5., 9., 4.].iter().enumerate() {
-        let c = r.left_center() + vec2(i as f32 * 4.7 + 2., 0.);
-        ui.painter().line_segment(
-            [c - vec2(0., *h), c + vec2(0., *h)],
-            Stroke::new(2.8_f32, MINT),
-        );
-    }
-    ui.label(RichText::new("Musithera").strong().size(20.));
 }
 fn section(ui: &mut Ui, title: &str) {
     ui.add_space(5.);
@@ -100,231 +99,46 @@ impl Studio {
             self.create_ui_main(ctx);
             return;
         }
-        TopBottomPanel::top("header")
-            .frame(
-                BoxFrame::new()
-                    .fill(if self.editor { PANEL } else { C::from_rgb(19, 19, 21) })
-                    .inner_margin(Margin::symmetric(14, 7)),
-            )
+        // Same application navigation as Compose; only the workspace content changes.
+        self.navigation_panel(ctx);
+        TopBottomPanel::bottom("editor-player")
+            .frame(BoxFrame::new().fill(FLOOR).stroke(Stroke::new(1_f32, BORDER))
+                .corner_radius(9).outer_margin(Margin::symmetric(4, 4))
+                .inner_margin(Margin::symmetric(12, 8)))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    logo(ui);
-                    ui.add_space(10.);
-                    ui.add_enabled_ui(self.rec.is_none(), |ui| {
-                        for (editor, text) in [(false, "Create"), (true, "Editor")] {
-                            let active = editor == self.editor;
-                            if ui
-                                .add_sized(
-                                    [82., 32.],
-                                    Button::new(RichText::new(text).strong().color(if active {
-                                        BG
-                                    } else {
-                                        DIM
-                                    }))
-                                    .fill(if active { MINT } else { WELL })
-                                    .corner_radius(16),
-                                )
-                                .clicked()
-                                && !active
-                            {
-                                self.workspace(editor);
-                            }
-                        }
-                    })
-                    .response
-                    .on_hover_text("Stop recording before leaving the editor");
-                    ui.separator();
-                    ui.add_enabled_ui(!self.busy() && self.rec.is_none(), |ui| {
-                        ui.menu_button("File", |ui| {
-                            if ui.button("New session").clicked() && self.switch_ok() {
-                                self.apply(Output::Opened(Box::default(), None));
-                                ui.close_menu()
-                            }
-                            if ui.button("Open project…").clicked()
-                                && self.switch_ok()
-                                && let Some(path) = FileDialog::new()
-                                    .add_filter("Musithera", &["muse"])
-                                    .pick_file()
-                            {
-                                self.load(path, false);
-                                ui.close_menu()
-                            }
-                            if ui
-                                .add_enabled(
-                                    recovery_file().is_file(),
-                                    Button::new("Recover last session"),
-                                )
-                                .clicked()
-                                && self.switch_ok()
-                            {
-                                self.load(recovery_file(), true);
-                                ui.close_menu()
-                            }
-                            if ui.button("Save as…").clicked() {
-                                self.save(true);
-                                ui.close_menu()
-                            }
-                        });
-                        if self.editor
-                            && ui
-                                .button("Import")
-                                .on_hover_text("Import audio   Ctrl I")
-                                .clicked()
-                        {
-                            self.pick_audio()
-                        }
-                        if ui
-                            .button("Save")
-                            .on_hover_text("Save project   Ctrl S")
-                            .clicked()
-                        {
-                            self.save(false)
-                        }
-                    });
-                    ui.add_space(8.);
-                    ui.add(
-                        TextEdit::singleline(&mut self.p.name)
-                            .frame(false)
-                            .desired_width(130.)
-                            .hint_text("Session name")
-                            .text_color(TEXT),
-                    );
-                    if self.dirty {
-                        ui.colored_label(MINT, "•");
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.editor {
-                            ui.add_enabled_ui(!self.busy(), |ui| {
-                                ui.menu_button(
-                                    RichText::new("Export").strong().color(MINT),
-                                    |ui| {
-                                        for (i, title) in
-                                            ["Full mix", "Marked range", "Separate tracks"]
-                                                .iter()
-                                                .enumerate()
-                                        {
-                                            if ui.button(*title).clicked() {
-                                                self.export(i == 1, i == 2);
-                                                ui.close_menu()
-                                            }
-                                        }
-                                        label(ui, "WAV    /    24 bit    /    48 kHz");
-                                    },
-                                );
-                            });
-                        }
-                        if ui
-                            .selectable_label(
-                                if self.editor {
-                                    self.tab == Tab::Engine
-                                } else {
-                                    self.create.engine
-                                },
-                                RichText::new(if self.ready {
-                                    "ACE Step 1.5   /   Local"
-                                } else {
-                                    "Set up engine"
-                                })
-                                .color(if self.ready {
-                                    MINT
-                                } else {
-                                    CORAL
-                                }),
-                            )
-                            .clicked()
-                        {
-                            if self.editor {
-                                self.tab = Tab::Engine
-                            } else {
-                                self.create.engine = true
-                            }
-                        }
-                    });
-                });
+                self.transport_ui(ui);
+                self.editor_status(ui);
             });
-        TopBottomPanel::bottom("status")
-            .frame(
-                BoxFrame::new()
-                    .fill(WELL)
-                    .inner_margin(Margin::symmetric(14, 6)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if self.editor && let Some((b, _, name, ..)) = &self.preview {
-                        ui.colored_label(
-                            MINT,
-                            format!(
-                                "Preview   {}   {}",
-                                time(b.position()),
-                                name.chars().take(28).collect::<String>()
-                            ),
-                        );
-                        if ui.small_button("Stop").clicked() {
-                            self.preview = None;
-                        }
-                    }
-                    if let Some(j) = &self.job {
-                        ui.spinner();
-                        ui.label(format!("{} s", j.started.elapsed().as_secs()));
-                        if j.generating && ui.button("Cancel").clicked() {
-                            j.stop.store(true, Relaxed)
-                        }
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        label(ui, "48 kHz    /    Stereo");
-                        if self.editor { self.volume_ui(ui); }
-                        ui.add_space(14.);
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add(
-                                Label::new(
-                                    RichText::new(&self.status).size(13.).color(if self.error {
-                                        CORAL
-                                    } else {
-                                        DIM
-                                    }),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(&self.status);
-                        })
-                    });
-                });
-            });
-        SidePanel::left("tools")
+        SidePanel::right("editor-inspector")
             .resizable(true)
-            .default_width(316.)
-            .width_range(296.0..=420.0)
-            .frame(BoxFrame::new().fill(PANEL).inner_margin(15))
+            .default_width(300.)
+            .width_range(270.0..=400.0)
+            .frame(card())
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    for (tab, s) in [
-                        (Tab::Create, "Quick AI"),
+                ui.label(RichText::new(match self.tab {
+                    Tab::Create => "Generation",
+                    Tab::Clip => "Inspector",
+                    Tab::Library => "Session audio",
+                    Tab::Engine => "Local engine",
+                }).size(20.).strong());
+                ui.horizontal_wrapped(|ui| {
+                    for (tab, title) in [
                         (Tab::Clip, "Inspector"),
                         (Tab::Library, "Library"),
+                        (Tab::Create, "Quick AI"),
+                        (Tab::Engine, "Engine"),
                     ] {
-                        if ui
-                            .add_sized(
-                                [ui.max_rect().width() / 3. - 5., 32.],
-                                Button::new(
-                                    RichText::new(s)
-                                        .color(if self.tab == tab { MINT } else { DIM })
-                                        .strong(),
-                                )
-                                .selected(self.tab == tab),
-                            )
-                            .clicked()
-                        {
-                            self.tab = tab
+                        if ui.selectable_label(self.tab == tab, title).clicked() {
+                            self.tab = tab;
                         }
                     }
                 });
                 ui.separator();
                 if self.tab == Tab::Create {
-                    TopBottomPanel::bottom("generate")
-                        .frame(BoxFrame::new().inner_margin(Margin::symmetric(0, 8)))
+                    TopBottomPanel::bottom("editor-generate")
+                        .frame(BoxFrame::new().fill(FLOOR).inner_margin(Margin::symmetric(0, 8)))
                         .show_inside(ui, |ui| {
-                            let busy = self.busy();
-                            ui.add_enabled_ui(!busy, |ui| {
+                            ui.add_enabled_ui(!self.busy(), |ui| {
                                 let title = if !self.ready {
                                     "Set up ACE Step"
                                 } else if self.p.recipe.mode == "repaint" {
@@ -334,20 +148,14 @@ impl Studio {
                                 } else {
                                     "Generate audio"
                                 };
-                                if primary(ui, title, vec2(ui.available_width(), 42.)) {
-                                    if self.ready {
-                                        self.generate()
-                                    } else {
-                                        self.tab = Tab::Engine
-                                    }
+                                if primary(ui, title, vec2(ui.available_width(), 40.)) {
+                                    if self.ready { self.generate(); } else { self.tab = Tab::Engine; }
                                 }
                             });
                         });
                 }
-                ScrollArea::vertical()
-                    .id_salt(("panel", self.tab as u8))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                ScrollArea::vertical().id_salt(("editor-panel", self.tab as u8))
+                    .auto_shrink([false, false]).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         match self.tab {
                             Tab::Create => self.create_ui(ui),
@@ -357,24 +165,76 @@ impl Studio {
                         }
                     });
             });
-        CentralPanel::default()
-            .frame(BoxFrame::new().fill(BG))
-            .show(ctx, |ui| {
-                self.transport_ui(ui);
-                if self.mixer {
-                    TopBottomPanel::bottom("mix")
-                        .resizable(true)
-                        .height_range(146.0..=300.0)
-                        .default_height(185.)
-                        .frame(BoxFrame::new().fill(PANEL).inner_margin(12))
-                        .show_inside(ui, |ui| self.mixer_ui(ui));
+        CentralPanel::default().frame(card()).show(ctx, |ui| {
+            self.editor_header(ui);
+            if self.mixer {
+                TopBottomPanel::bottom("mix").resizable(true)
+                    .height_range(136.0..=300.0).default_height(174.)
+                    .frame(BoxFrame::new().fill(WELL).corner_radius(10)
+                        .outer_margin(Margin::symmetric(0, 5)).inner_margin(10))
+                    .show_inside(ui, |ui| self.mixer_ui(ui));
+            }
+            if self.roll {
+                self.piano_roll(ui);
+            } else {
+                self.timeline(ui);
+            }
+        });
+    }
+    fn editor_header(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Editor").size(25.).strong());
+            label(ui, &format!("{} tracks", self.p.tracks.len()));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!self.busy() && self.rec.is_none(), |ui| {
+                if ui.button("Import audio").on_hover_text("Ctrl I").clicked() {
+                    self.pick_audio();
                 }
-                if self.roll {
-                    self.piano_roll(ui)
-                } else {
-                    self.timeline(ui)
+                if ui.button("Save").on_hover_text("Ctrl S").clicked() {
+                    self.save(false);
                 }
             });
+            ui.add_enabled_ui(!self.busy(), |ui| {
+                ui.menu_button(RichText::new("Export").strong().color(ACCENT), |ui| {
+                    for (i, title) in ["Full mix", "Marked range", "Separate tracks"].iter().enumerate() {
+                        if ui.button(*title).clicked() {
+                            self.export(i == 1, i == 2);
+                            ui.close_menu();
+                        }
+                    }
+                    label(ui, "WAV · 24 bit · 48 kHz");
+                });
+            });
+            ui.separator();
+            if ui.selectable_label(!self.roll, "Arrangement").clicked() { self.roll = false; }
+            if ui.selectable_label(self.roll, "Piano roll").clicked() { self.roll = true; }
+            ui.toggle_value(&mut self.mixer, "Mixer");
+        });
+        ui.add_space(4.);
+        ui.separator();
+    }
+    fn editor_status(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if let Some((b, _, name, ..)) = &self.preview {
+                ui.colored_label(ACCENT, format!("Preview · {} · {}", time(b.position()),
+                    name.chars().take(28).collect::<String>()));
+                if ui.small_button("Stop preview").clicked() { self.preview = None; }
+            }
+            if let Some(job) = &self.job {
+                ui.spinner();
+                label(ui, &format!("{} s", job.started.elapsed().as_secs()));
+                if job.generating && ui.small_button("Cancel").clicked() {
+                    job.stop.store(true, Relaxed);
+                }
+            }
+            ui.add(Label::new(RichText::new(&self.status).size(12.)
+                .color(if self.error { CORAL } else { DIM })).truncate())
+                .on_hover_text(&self.status);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                label(ui, "48 kHz · Stereo");
+            });
+        });
     }
     fn create_ui(&mut self, ui: &mut Ui) {
         section(ui, "Generation");
@@ -734,69 +594,42 @@ impl Studio {
         }
     }
     fn transport_ui(&mut self, ui: &mut Ui) {
-        BoxFrame::new()
-            .fill(PANEL)
-            .inner_margin(Margin::symmetric(12, 10))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("■").on_hover_text("Stop and rewind").clicked() {
-                        self.playback = None;
-                        self.preview = None;
-                        self.seek(0.);
-                        self.view = 0.
-                    }
-                    if primary(
-                        ui,
-                        if self.playback.is_some() || self.preview.is_some() {
-                            "II"
-                        } else {
-                            "▶"
-                        },
-                        vec2(46., 31.),
-                    ) {
-                        self.toggle()
-                    }
-                    let recording = self.rec.as_ref().map(|r| r.started.elapsed().as_secs());
-                    if ui
-                        .button(
-                            RichText::new(recording.map_or("Rec".into(), |s| format!("■ {s}s")))
-                                .color(CORAL),
-                        )
-                        .on_hover_text("Record the default input")
-                        .clicked()
-                    {
-                        self.record()
-                    }
-                    ui.toggle_value(&mut self.repeat, "Loop")
-                        .on_hover_text("Repeat the marked range");
-                    ui.add_space(6.);
-                    ui.label(
-                        RichText::new(time(self.cursor))
-                            .monospace()
-                            .size(18.)
-                            .color(MINT),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.toggle_value(&mut self.mixer, "Mixer");
-                        if ui
-                            .add_enabled(!self.redo.is_empty(), Button::new("Redo"))
-                            .clicked()
-                        {
-                            self.history(true)
-                        }
-                        if ui
-                            .add_enabled(!self.undo.is_empty(), Button::new("Undo"))
-                            .clicked()
-                        {
-                            self.history(false)
-                        }
-                    })
-                });
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("■").on_hover_text("Stop and rewind").clicked() {
+                self.playback = None;
+                self.preview = None;
+                self.seek(0.);
+                self.view = 0.;
+            }
+            if ui.add_sized([44., 32.],
+                Button::new(RichText::new(if self.playback.is_some() || self.preview.is_some() { "Ⅱ" } else { "▶" })
+                    .color(NAV).strong()).fill(C::WHITE).corner_radius(16).stroke(Stroke::NONE))
+                .on_hover_text("Play / pause (Space)").clicked()
+            {
+                self.toggle();
+            }
+            let recording = self.rec.as_ref().map(|r| r.started.elapsed().as_secs());
+            if ui.button(RichText::new(recording.map_or("● Rec".into(), |s| format!("■ {s}s"))).color(CORAL))
+                .on_hover_text("Record the default input").clicked()
+            {
+                self.record();
+            }
+            ui.toggle_value(&mut self.repeat, "Loop").on_hover_text("Repeat the marked range");
+            ui.label(RichText::new(time(self.cursor)).monospace().size(17.).color(TEXT));
+            label(ui, &format!("/ {}", time(self.p.length())));
+            ui.separator();
+            if ui.add_enabled(!self.undo.is_empty(), Button::new("Undo")).clicked() { self.history(false); }
+            if ui.add_enabled(!self.redo.is_empty(), Button::new("Redo")).clicked() { self.history(true); }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().slider_width = 94.;
+                self.volume_ui(ui);
+                label(ui, "Volume");
             });
+        });
     }
     fn mixer_ui(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Mixer").strong().size(15.));
+            ui.label(RichText::new("Mixer").strong().size(17.));
             label(ui, "Select a channel to edit its effects");
         });
         ui.separator();
