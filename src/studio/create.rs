@@ -604,7 +604,7 @@ impl Studio {
         }));
     }
     fn feedback_bubble(&self, ui: &mut Ui, feedback: &ComposeFeedback) {
-        Card::new().fill(SURFACE).stroke(Stroke::new(1., BORDER))
+        Card::new().fill(SURFACE).stroke(Stroke::new(1_f32, BORDER))
             .corner_radius(12).inner_margin(12).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if let Some(error) = &feedback.error {
