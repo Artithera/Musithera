@@ -47,13 +47,11 @@ fn waveform(painter: &Painter, rect: Rect, c: &Clip, a: &Asset, color: C) {
 impl Studio {
     pub(super) fn timeline(&mut self, ui: &mut Ui) {
         BoxFrame::new()
-            .inner_margin(Margin::symmetric(12, 8))
+            .fill(WELL).corner_radius(8)
+            .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("Piano roll").clicked() {
-                        self.roll = true
-                    }
-                    if ui.button("+ Track").clicked() {
+                ui.horizontal_wrapped(|ui| {
+                    if primary(ui, "+ Track", vec2(86., 30.)) {
                         self.track = Some(self.p.tracks.len());
                         self.selected = None;
                         self.p
@@ -107,7 +105,7 @@ impl Studio {
         let step = beat * 2_f64.powf((65. / (beat * zoom as f64)).log2().ceil().max(0.));
         let ticks = (start / step).floor() as i32..=((start + visible) / step).ceil() as i32;
         let paint = ui.painter();
-        paint.rect_filled(r, 0, WELL);
+        paint.rect_filled(r, 6, SURFACE);
         paint.text(
             r.left_center() + vec2(13., 0.),
             Align2::LEFT_CENTER,
@@ -120,7 +118,7 @@ impl Studio {
         ruler.rect_filled(
             Rect::from_x_y_ranges(a..=b, r.y_range()),
             0,
-            C::from_rgb(29, 62, 61),
+            C::from_rgb(23, 61, 73),
         );
         ruler.line_segment(
             [pos2(a, r.top()), pos2(b, r.top())],
@@ -164,11 +162,12 @@ impl Studio {
         let body = Rect::from_min_size(pos2(r.left(), top), vec2(w, h));
         let lanes = body.with_min_x(origin);
         let bg = ui.painter_at(lanes);
+        bg.rect_filled(lanes, 6, WELL);
         for i in ticks.clone() {
             bg.vline(
                 x(i as f64 * step),
                 lanes.y_range(),
-                Stroke::new(1_f32, LINE),
+                Stroke::new(1_f32, LINE.gamma_multiply(0.6)),
             );
         }
         bg.rect_filled(
@@ -233,14 +232,14 @@ impl Studio {
                         let painter = ui.painter_at(header);
                         painter.rect_filled(
                             header,
-                            4,
-                            if self.track == Some(t) { LINE } else { PANEL },
+                            7,
+                            if self.track == Some(t) { SURFACE } else { FLOOR },
                         );
-                        painter.rect_filled(header.with_max_x(header.left() + 3.), 2, color);
+                        painter.rect_filled(header.shrink2(vec2(0., 9.)).with_max_x(header.left() + 3.), 2, color);
                         painter.text(
                             header.min + vec2(12., 15.),
                             Align2::LEFT_TOP,
-                            format!("{:02}   {}", t + 1, self.p.tracks[t].name),
+                            format!("{:02}   {}", t + 1, self.p.tracks[t].name.chars().take(16).collect::<String>()),
                             FontId::proportional(14.),
                             TEXT,
                         );
@@ -298,13 +297,13 @@ impl Studio {
                             let selected = self.selected == Some((t, i));
                             let a = &self.p.assets[c.asset];
                             let ink = if self.p.tracks[t].mute { DIM } else { color };
-                            painter.rect_filled(rect, 5, ink.gamma_multiply(0.24));
+                            painter.rect_filled(rect, 8, ink.gamma_multiply(0.19));
                             painter.rect_stroke(
                                 rect,
-                                5,
+                                8,
                                 Stroke::new(
                                     if selected { 2_f32 } else { 1_f32 },
-                                    if selected { TEXT } else { ink },
+                                    if selected { ACCENT } else { ink.gamma_multiply(0.55) },
                                 ),
                                 StrokeKind::Inside,
                             );
@@ -403,14 +402,14 @@ impl Studio {
         if !self.p.tracks.is_empty() {
             let px = x(self.cursor);
             let play = ui.painter_at(Rect::from_min_max(pos2(origin, r.top()), lanes.max));
-            play.vline(px, r.top()..=lanes.bottom(), Stroke::new(1.4_f32, CORAL));
+            play.vline(px, r.top()..=lanes.bottom(), Stroke::new(1.4_f32, TEXT));
             play.add(Shape::convex_polygon(
                 vec![
                     pos2(px - 5., r.top()),
                     pos2(px + 5., r.top()),
                     pos2(px, r.top() + 9.),
                 ],
-                CORAL,
+                TEXT,
                 Stroke::NONE,
             ));
         }
