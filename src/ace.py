@@ -19,6 +19,8 @@ def run(job):
     mode = request["task_type"]
     if mode != "text2music":
         request["src_audio"] = str(job / "source.wav")
+    elif (job / "reference.wav").is_file():
+        request["reference_audio"] = str(job / "reference.wav")
     handler = AceStepHandler()
     status, ready = handler.initialize_service(
         project_root=os.getcwd(),

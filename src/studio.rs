@@ -17,6 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod artwork;
+mod create;
 mod panels;
 mod roll;
 mod timeline;
@@ -29,6 +31,7 @@ enum Tab {
 }
 enum Output {
     Added(Vec<Asset>, f64, bool),
+    Library(Vec<Asset>, bool),
     Saved(PathBuf, u64),
     Opened(Box<Project>, Option<PathBuf>),
     Done(String),
@@ -61,6 +64,8 @@ struct Grip {
     x: f32,
 }
 pub struct Studio {
+    editor: bool,
+    create: create::CreateView,
     p: Project,
     path: Option<PathBuf>,
     undo: Vec<Project>,
@@ -81,7 +86,7 @@ pub struct Studio {
     view: f64,
     grip: Option<Grip>,
     playback: Option<Playback>,
-    preview: Option<(Playback, f64, String)>,
+    preview: Option<(Playback, f64, String, String)>,
     rec: Option<Recorder>,
     meter: f32,
     job: Option<Job>,
@@ -113,6 +118,8 @@ impl Studio {
         panels::style(&cc.egui_ctx);
         let root = engine::locate();
         let mut s = Self {
+            editor: false,
+            create: Default::default(),
             p: Project::default(),
             path: None,
             undo: vec![],
@@ -157,6 +164,7 @@ impl Studio {
             if file.extension().is_some_and(|e| e == "muse") {
                 s.load(file, false)
             } else {
+                s.editor = true;
                 s.import(vec![file])
             }
         }
@@ -201,14 +209,18 @@ impl Studio {
         }
     }
     fn audition(&mut self, a: Asset) {
+        self.listen(a, 0.);
+    }
+    fn listen(&mut self, a: Asset, start: f64) {
         self.playback = None;
         self.preview = None;
         let mut session = Project::default();
         session.master = self.p.master;
         let name = a.name.clone();
+        let id = a.id.clone();
         session.add(a, 0.);
-        match Playback::play(&session, 0., false) {
-            Ok(b) => self.preview = Some((b, session.length(), name)),
+        match Playback::play(&session, start, false) {
+            Ok(b) => self.preview = Some((b, session.length(), name, id)),
             Err(e) => self.fail(format!("{e:#}")),
         }
     }
@@ -259,9 +271,40 @@ impl Studio {
         });
     }
     fn generate(&mut self) {
-        let p = self.p.clone();
+        let mut p = self.p.clone();
         let root = self.root.clone();
-        let clip = self.clip().cloned();
+        let editor = self.editor;
+        let clip = if editor {
+            if p.recipe.mode == "text2music" {
+                None
+            } else {
+                self.clip().cloned()
+            }
+        } else {
+            p.recipe = p.draft.clone();
+            p.region = p.recipe.marked.unwrap_or([0., 10.]);
+            match p
+                .recipe
+                .input
+                .as_ref()
+                .map(|input| input.resolve(&p.assets))
+                .transpose()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    self.fail(e.to_string());
+                    return;
+                }
+            }
+        };
+        if p.recipe.prompt.trim().is_empty() {
+            self.fail("Describe the sound first");
+            return;
+        }
+        if p.recipe.mode != "text2music" && clip.is_none() {
+            self.fail("Choose source audio first");
+            return;
+        }
         let at = if p.recipe.mode == "text2music" {
             self.cursor
         } else {
@@ -272,11 +315,16 @@ impl Studio {
             let assets = engine::generate(&root, &p, clip.as_ref(), cpu, &stop, |msg| {
                 let _ = tx.send(Event::Progress(msg));
             })?;
-            Ok(Output::Added(assets, at, true))
+            Ok(if editor {
+                Output::Added(assets, at, true)
+            } else {
+                Output::Library(assets, true)
+            })
         });
     }
     fn import(&mut self, paths: Vec<PathBuf>) {
         let at = self.cursor;
+        let editor = self.editor;
         self.spawn("Decoding audio", false, false, move |_, _| {
             let mut assets = vec![];
             let mut total = 0;
@@ -286,7 +334,11 @@ impl Studio {
                 ensure!(total <= MAX_FRAMES * 2, "Import exceeds one hour");
                 assets.push(a)
             }
-            Ok(Output::Added(assets, at, false))
+            Ok(if editor {
+                Output::Added(assets, at, false)
+            } else {
+                Output::Library(assets, false)
+            })
         });
     }
     fn pick_audio(&mut self) {
@@ -371,20 +423,46 @@ impl Studio {
         }
     }
     fn apply(&mut self, result: Output) {
+        if let Output::Added(assets, ..) | Output::Library(assets, _) = &result
+            && self
+                .p
+                .assets
+                .iter()
+                .chain(assets)
+                .map(|a| a.sound.data.len())
+                .sum::<usize>()
+                > MAX_FRAMES * 2
+        {
+            self.fail("Session media limit reached. Remove unused media first.");
+            return;
+        }
         match result {
-            Output::Added(assets, at, takes) => {
-                if self
-                    .p
-                    .assets
-                    .iter()
-                    .chain(&assets)
-                    .map(|a| a.sound.data.len())
-                    .sum::<usize>()
-                    > MAX_FRAMES * 2
-                {
-                    self.fail("Session media limit reached. Remove unused media first.");
+            Output::Library(assets, generated) => {
+                let first = self.p.assets.len();
+                let count = assets.len();
+                self.p.assets.extend(assets);
+                if count == 0 {
                     return;
                 }
+                if generated {
+                    self.create.query.clear();
+                    self.create.favorites = false;
+                    self.create.reveal = true;
+                    self.info(if count == 1 {
+                        "Take ready in Create"
+                    } else {
+                        "Takes ready in Create"
+                    });
+                } else {
+                    self.attach(first);
+                    self.info(if count == 1 {
+                        "Audio attached to the draft"
+                    } else {
+                        "First file attached. Choose other imports from Audio."
+                    });
+                }
+            }
+            Output::Added(assets, at, takes) => {
                 let first = self.p.tracks.len();
                 let n = assets.len();
                 for (i, a) in assets.into_iter().enumerate() {
@@ -415,6 +493,7 @@ impl Studio {
                 }
             }
             Output::Opened(p, path) => {
+                self.create.reset();
                 self.playback = None;
                 self.preview = None;
                 self.cursor = 0.;
@@ -423,7 +502,7 @@ impl Studio {
                 self.track = None;
                 self.undo.clear();
                 self.redo.clear();
-                self.dirty = path.is_none() && !p.assets.is_empty();
+                self.dirty = path.is_none() && *p != Project::default();
                 self.p = *p;
                 self.path = path;
                 self.skip_history = true;
@@ -499,7 +578,7 @@ impl Studio {
                 _ => {}
             }
         }
-        if let Some((b, end, _)) = &self.preview {
+        if let Some((b, end, ..)) = &self.preview {
             self.meter = b.peak().max(self.meter * 0.87);
             if b.position() >= *end - 0.00001 {
                 self.preview = None
@@ -566,12 +645,13 @@ impl Studio {
                 (true, Key::I) => self.pick_audio(),
                 (true, Key::Z) => self.history(shift),
                 (true, Key::Y) => self.history(true),
-                (false, Key::Space) => self.toggle(),
-                (false, Key::Home) => {
+                (false, Key::Space) if self.editor => self.toggle(),
+                (false, Key::Space) => self.preview = None,
+                (false, Key::Home) if self.editor => {
                     self.seek(0.);
                     self.view = 0.
                 }
-                (false, Key::S | Key::Delete) | (true, Key::D) => self.edit(k),
+                (false, Key::S | Key::Delete) | (true, Key::D) if self.editor => self.edit(k),
                 _ => {}
             }
         }
@@ -624,6 +704,7 @@ impl eframe::App for Studio {
                         .zip(&old.tracks)
                         .any(|(a, b)| a.clips.len() != b.clips.len())
                     || self.p.tracks.len() != old.tracks.len()
+                    || self.p.assets.len() != old.assets.len()
                     || self.selected.is_some_and(|(t, i)| {
                         old.tracks.get(t).is_none_or(|tr| i >= tr.clips.len())
                     })

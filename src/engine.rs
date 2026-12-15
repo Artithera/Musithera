@@ -84,6 +84,16 @@ pub fn generate(
     }
     let mut duration = r.duration as f64;
     let mut range = [0., -1.];
+    r.input = clip.map(|c| {
+        Box::new(AudioInput {
+            id: p.assets[c.asset].id.clone(),
+            clip: Clip {
+                start: 0.,
+                ..c.clone()
+            },
+        })
+    });
+    r.marked = None;
     if r.mode != "text2music" {
         let c = clip.context("Select a clip to use as input")?;
         ensure!(
@@ -97,8 +107,14 @@ pub fn generate(
                 range[1] - range[0] >= 0.5,
                 "Mark at least half a second inside the selected clip"
             );
+            r.marked = Some(range);
         }
         audio::write_wav(&dir.join("source.wav"), audio::source(p, c))?;
+    } else if let Some(c) = clip {
+        audio::write_wav(
+            &dir.join("reference.wav"),
+            audio::source(p, c).take(frames(30.)),
+        )?;
     }
     let payload = serde_json::json!({
         "task_type":r.mode,"caption":r.prompt,"instrumental":r.instrumental,"bpm":r.bpm,
@@ -175,7 +191,13 @@ pub fn generate(
         }
         a.name = format!(
             "{}  ·  {}",
-            r.prompt.chars().take(24).collect::<String>(),
+            r.prompt
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .take(32)
+                .collect::<String>(),
             r.seed
         );
         r.seed += 1;
@@ -238,7 +260,7 @@ mod tests {
         p.recipe.duration = 10;
         p.recipe.random = false;
         p.region = [3., 6.];
-        for mode in ["text2music", "cover", "repaint"] {
+        for mode in ["text2music", "text2music", "cover", "repaint"] {
             p.recipe.mode = mode.into();
             let input = p.tracks.first().map(|t| &t.clips[0]);
             let a = generate(
@@ -253,6 +275,11 @@ mod tests {
             assert!((a.duration() - 10.).abs() < 0.2);
             assert!(a.sound.peaks.iter().any(|&v| v > 0.01));
             assert_eq!(a.recipe.as_ref().unwrap().seed, 42);
+            assert_eq!(a.recipe.as_ref().unwrap().input.is_some(), input.is_some());
+            assert_eq!(
+                a.recipe.as_ref().unwrap().marked.is_some(),
+                mode == "repaint"
+            );
             p.add(a, 0.);
         }
         Ok(())
