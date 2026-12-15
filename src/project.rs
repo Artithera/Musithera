@@ -22,6 +22,12 @@ pub struct Recipe {
     pub mode: String,
     pub prompt: String,
     #[serde(default)]
+    pub auto_plan: bool,
+    #[serde(default)]
+    pub request: String,
+    #[serde(default)]
+    pub timesignature: String,
+    #[serde(default)]
     pub title: String,
     pub lyrics: String,
     pub instrumental: bool,
@@ -47,6 +53,9 @@ impl Default for Recipe {
         Self {
             mode: "text2music".into(),
             prompt: String::new(),
+            auto_plan: false,
+            request: String::new(),
+            timesignature: String::new(),
             title: String::new(),
             lyrics: String::new(),
             instrumental: true,
