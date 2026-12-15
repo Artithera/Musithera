@@ -448,6 +448,7 @@ impl Studio {
                     self.create.query.clear();
                     self.create.favorites = false;
                     self.create.reveal = true;
+                    self.create.select_new_take(first);
                     self.info(if count == 1 {
                         "Take ready in Create"
                     } else {
