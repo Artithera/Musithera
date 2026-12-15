@@ -315,6 +315,32 @@ fn short_loop_accepts_updates_between_frames() {
     tx.send(Playback::state(&p, None, false)).unwrap();
     assert!(stream.next().is_none());
 }
+#[test]
+fn monitor_volume_applies_to_both_channels_without_changing_mix() {
+    let mut p = Project::default();
+    p.add(Asset::from_frames("test".into(), vec![[0.5, -0.5]; 256], None).unwrap(), 0.);
+    let (_, updates) = mpsc::channel();
+    let clock = Arc::new(Clock::default());
+    let mut stream = Stream {
+        state: Playback::state(&p, None, false),
+        updates,
+        clock: clock.clone(),
+        pos: 0,
+        right: None,
+        peak: 0.,
+        block: 0,
+    };
+    assert_eq!(stream.next(), Some(0.5));
+    assert_eq!(stream.next(), Some(-0.5));
+    clock.volume.store(40, Relaxed);
+    assert_eq!(stream.next(), Some(0.2));
+    assert_eq!(stream.next(), Some(-0.2));
+    clock.volume.store(0, Relaxed);
+    assert_eq!(stream.next(), Some(0.));
+    assert_eq!(stream.next(), Some(0.));
+    assert_eq!(Mixer::new(&p).sample(0), [0.5, -0.5]);
+}
+
 pub struct Playback {
     _output: OutputStream,
     updates: mpsc::Sender<State>,
