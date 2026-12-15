@@ -12,7 +12,7 @@ from acestep.handler import AceStepHandler
 from acestep.inference import GenerationConfig, GenerationParams, generate_music
 
 
-def plan_song(job, request):
+def plan_song(job, request, user_query):
     from acestep.inference import create_sample
     from acestep.llm_inference import LLMHandler
 
@@ -30,7 +30,7 @@ def plan_song(job, request):
         if not ready:
             raise RuntimeError(status)
         query = request["caption"]
-        lower = query.lower()
+        lower = (user_query or query).lower()
         instrumental = any(word in lower for word in ("instrumental", "no vocals", "without vocals", "no singing"))
         result = create_sample(lm, query, instrumental=instrumental)
         if not result.success or not result.caption.strip():
@@ -38,8 +38,8 @@ def plan_song(job, request):
         lyrics = result.lyrics or ""
         instrumental = instrumental or result.instrumental or not lyrics.strip() or lyrics.strip().lower() == "[instrumental]"
         request.update(
-            caption=result.caption[:4000],
-            lyrics="[Instrumental]" if instrumental else lyrics[:12000],
+            caption=result.caption[:512],
+            lyrics="[Instrumental]" if instrumental else lyrics[:4096],
             instrumental=bool(instrumental),
             bpm=max(30, min(300, int(result.bpm or request["bpm"]))),
             keyscale=result.keyscale or "",
@@ -60,8 +60,9 @@ def run(job):
     seed = request.pop("seed")
     mode = request["task_type"]
     auto_plan = request.pop("auto_plan", False)
+    user_query = request.pop("user_query", "")
     if auto_plan and mode == "text2music":
-        plan_song(job, request)
+        plan_song(job, request, user_query)
     (job / "progress").write_text("Loading audio generation model", encoding="utf-8")
     if mode != "text2music":
         request["src_audio"] = str(job / "source.wav")
