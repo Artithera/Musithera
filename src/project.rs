@@ -21,6 +21,8 @@ pub fn frames(sec: f64) -> usize {
 pub struct Recipe {
     pub mode: String,
     pub prompt: String,
+    #[serde(default)]
+    pub title: String,
     pub lyrics: String,
     pub instrumental: bool,
     pub language: String,
@@ -45,6 +47,7 @@ impl Default for Recipe {
         Self {
             mode: "text2music".into(),
             prompt: String::new(),
+            title: String::new(),
             lyrics: String::new(),
             instrumental: true,
             language: "unknown".into(),
