@@ -1,10 +1,11 @@
 use super::{panels::*, *};
 use egui::{Color32 as C, Frame as Card, *};
 
-const SURFACE: C = C::from_rgb(24, 24, 27);
-const FLOOR: C = C::from_rgb(10, 10, 12);
-const BORDER: C = C::from_rgb(43, 43, 47);
-const ACCENT: C = C::from_rgb(233, 89, 139);
+const SURFACE: C = C::from_rgb(39, 39, 46);
+const FLOOR: C = C::from_rgb(23, 24, 32);
+const NAV: C = C::from_rgb(10, 10, 13);
+const BORDER: C = C::from_rgb(53, 54, 63);
+const ACCENT: C = C::from_rgb(29, 156, 178);
 const STARTERS: [(&str, &str); 4] = [
     (
         "Cinematic",
@@ -36,6 +37,8 @@ pub(super) struct CreateView {
     playing: Option<usize>,
     position: f64,
     settings: bool,
+    advanced_open: bool,
+    songs: bool,
     pub(super) manual: bool,
     scroll_top: bool,
 }
@@ -86,7 +89,7 @@ fn pill(ui: &mut Ui, text: &str, active: bool) -> bool {
                 .color(if active { TEXT } else { DIM }),
         )
         .fill(if active {
-            C::from_rgb(49, 43, 49)
+            C::from_rgb(43, 47, 56)
         } else {
             C::TRANSPARENT
         })
@@ -94,6 +97,39 @@ fn pill(ui: &mut Ui, text: &str, active: bool) -> bool {
         .min_size(vec2(0., 29.)),
     )
     .clicked()
+}
+// Follow existing recipe parent links rather than introducing a new session store.
+fn lineage(assets: &[Asset], mut i: usize) -> Vec<usize> {
+    let mut chain = Vec::new();
+    while let Some(asset) = assets.get(i) {
+        if asset.recipe.is_none() { break; }
+        chain.push(i);
+        let Some(parent) = asset.recipe.as_ref().and_then(|r| r.parent.as_ref()) else { break; };
+        // Restrict to earlier takes, including for malformed or self-referential projects.
+        let Some(previous) = assets[..i].iter().rposition(|a| a.recipe.is_some() && &a.id == parent) else { break; };
+        i = previous;
+    }
+    chain.reverse();
+    chain
+}
+fn centered(ui: &mut Ui, max: f32, content: impl FnOnce(&mut Ui)) {
+    let width = ui.available_width().min(max).max(1.);
+    let pad = ((ui.available_width() - width) * 0.5).max(0.);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.;
+        ui.add_space(pad);
+        ui.allocate_ui_with_layout(vec2(width, 0.), Layout::top_down(Align::Min), |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing = vec2(8., 9.);
+            content(ui);
+        });
+    });
+}
+fn nav_button(ui: &mut Ui, text: &str, active: bool) -> bool {
+    ui.add_sized([ui.available_width(), 33.],
+        Button::new(RichText::new(text).color(if active { TEXT } else { DIM }))
+            .fill(if active { SURFACE } else { C::TRANSPARENT })
+            .stroke(Stroke::NONE).corner_radius(6)).clicked()
 }
 fn settings(ui: &mut Ui, r: &mut Recipe) {
     ui.separator();
@@ -193,6 +229,8 @@ impl Studio {
         self.create.scroll_top = true;
         self.create.settings = matches!(action, "Reuse" | "Remix" | "Repaint");
         self.create.manual = self.create.settings;
+        self.create.advanced_open = self.create.manual;
+        self.create.songs = false;
         if action == "Refine" {
             self.p.draft.mode = "text2music".into();
             self.p.draft.input = None;
@@ -225,88 +263,310 @@ impl Studio {
         if self.create.art.is_empty() {
             self.create.art = artwork::textures(ctx);
         }
+        SidePanel::left("creation-navigation")
+            .exact_width(196.)
+            .resizable(false)
+            .frame(Card::new().fill(NAV).inner_margin(12))
+            .show(ctx, |ui| self.creation_nav(ui));
         TopBottomPanel::bottom("creation-player")
-            .frame(Card::new().fill(SURFACE).inner_margin(Margin::symmetric(14, 9)))
+            .frame(Card::new().fill(FLOOR).stroke(Stroke::new(1_f32, BORDER)).inner_margin(Margin::symmetric(12, 9)))
             .show(ctx, |ui| self.player_ui(ui));
-        SidePanel::left("creation-composer")
-            .default_width(285.)
-            .width_range(255.0..=355.0)
-            .resizable(true)
-            .frame(Card::new().fill(SURFACE).inner_margin(14))
-            .show(ctx, |ui| {
-                TopBottomPanel::bottom("creation-submit")
-                    .frame(Card::new().fill(SURFACE).inner_margin(Margin::symmetric(0, 8)))
-                    .show_inside(ui, |ui| self.generate_button(ui));
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Create").size(19.).strong());
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.small_button("Clear").clicked() {
-                            self.p.draft = Recipe::default();
-                            self.create.settings = false;
-                            self.create.manual = false;
-                        }
-                    });
-                });
-                ui.separator();
-                let mut scroll = ScrollArea::vertical()
-                    .id_salt("composer-scroll").auto_shrink([false, false]);
-                if std::mem::take(&mut self.create.scroll_top) {
-                    scroll = scroll.vertical_scroll_offset(0.);
-                }
-                scroll.show(ui, |ui| self.composer(ui));
-            });
-        if let Some(i) = self.create.details.filter(|&i| self.p.assets.get(i).is_some_and(|a| a.recipe.is_some())) {
+        if self.create.songs
+            && let Some(i) = self.create.details.filter(|&i| self.p.assets.get(i).is_some_and(|a| a.recipe.is_some()))
+        {
             SidePanel::right("creation-details")
-                .default_width(244.)
+                .default_width(254.)
                 .width_range(220.0..=310.0)
                 .resizable(true)
-                .frame(Card::new().fill(SURFACE).inner_margin(14))
+                .frame(Card::new().fill(FLOOR).inner_margin(14))
                 .show(ctx, |ui| self.take_details(ui, i));
         }
         CentralPanel::default()
-            .frame(Card::new().fill(FLOOR).inner_margin(14))
+            .frame(Card::new().fill(FLOOR).inner_margin(18).corner_radius(10))
             .show(ctx, |ui| {
-                let count = self.p.assets.iter().filter(|a| a.recipe.is_some()).count();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Your music").size(21.).strong());
-                    label(ui, &format!("{count} tracks"));
-                });
-                ui.horizontal_wrapped(|ui| {
-                    if pill(ui, "All songs", !self.create.favorites) {
-                        self.create.favorites = false;
-                    }
-                    if pill(ui, "Favorites", self.create.favorites) {
-                        self.create.favorites = true;
-                    }
-                    ui.add(TextEdit::singleline(&mut self.create.query)
-                        .desired_width(160.).hint_text("Search music…"));
-                });
-                ui.separator();
-                if let Some(job) = &self.job
-                    && job.generating
-                {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spinner();
-                        ui.colored_label(ACCENT, &self.status);
-                        label(ui, &format!("{} s", job.started.elapsed().as_secs()));
-                    });
+                if self.create.songs {
+                    self.songs_page(ui);
+                } else {
+                    self.compose_page(ui);
                 }
-                let mut scroll = ScrollArea::vertical().id_salt("music-library").auto_shrink([false, false]);
-                if std::mem::take(&mut self.create.reveal) {
-                    scroll = scroll.vertical_scroll_offset(0.);
-                }
-                scroll.show(ui, |ui| self.history_ui(ui, count));
             });
         if self.create.engine {
             let mut open = true;
             Window::new("Local engine")
-                .open(&mut open)
-                .collapsible(false)
-                .default_width(370.)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .open(&mut open).collapsible(false).default_width(370.)
+                .resizable(false).anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| self.engine_ui(ui));
             self.create.engine = open;
+        }
+        if self.create.advanced_open && !self.editor {
+            let mut open = true;
+            Window::new("Creation settings").open(&mut open)
+                .collapsible(false).default_width(470.).max_width(560.)
+                .vscroll(true)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.selectable_label(!self.create.manual, "AI creation").clicked() {
+                            self.create.manual = false;
+                            self.p.draft.mode = "text2music".into();
+                        }
+                        if ui.selectable_label(self.create.manual, "Manual").clicked() {
+                            self.create.manual = true;
+                            self.create.settings = true;
+                        }
+                    });
+                    if self.create.manual {
+                        ui.add_enabled_ui(!self.busy(), |ui| self.manual_composer(ui));
+                    } else {
+                        ui.colored_label(DIM, "AI creation chooses the musical parameters for you. Select Manual to control them yourself.");
+                    }
+                });
+            self.create.advanced_open = open;
+        }
+    }
+    fn new_creation(&mut self) {
+        self.p.draft = Recipe::default();
+        self.create.manual = false;
+        self.create.settings = false;
+        self.create.advanced_open = false;
+        self.create.songs = false;
+        self.create.focus = true;
+        self.create.scroll_top = true;
+        self.info("Ready");
+    }
+    fn creation_nav(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            ui.colored_label(ACCENT, RichText::new("▶").size(21.));
+            ui.label(RichText::new("Musithera").size(21.).strong());
+        });
+        ui.add_space(14.);
+        if ui.add_enabled(!self.busy(),
+            Button::new(RichText::new("New session   +").strong().color(C::WHITE))
+                .min_size(vec2(ui.available_width(), 36.)).fill(ACCENT).stroke(Stroke::NONE).corner_radius(7)).clicked()
+        {
+            self.new_creation();
+        }
+        ui.add_space(8.);
+        if nav_button(ui, "Compose", !self.create.songs) { self.create.songs = false; }
+        if nav_button(ui, "Songs", self.create.songs) { self.create.songs = true; }
+        if nav_button(ui, "Editor", false) { self.workspace(true); }
+        ui.add_enabled_ui(!self.busy(), |ui| {
+            ui.menu_button("Project", |ui| {
+                if ui.button("New project").clicked() && self.switch_ok() {
+                    self.apply(Output::Opened(Box::default(), None));
+                    ui.close_menu();
+                }
+                if ui.button("Open project…").clicked() && self.switch_ok()
+                    && let Some(path) = FileDialog::new().add_filter("Musithera", &["muse"]).pick_file()
+                {
+                    self.load(path, false);
+                    ui.close_menu();
+                }
+                if ui.add_enabled(recovery_file().is_file(), Button::new("Recover last session")).clicked()
+                    && self.switch_ok()
+                {
+                    self.load(recovery_file(), true);
+                    ui.close_menu();
+                }
+                if ui.button("Save").clicked() { self.save(false); ui.close_menu(); }
+                if ui.button("Save as…").clicked() { self.save(true); ui.close_menu(); }
+            });
+            ui.add(TextEdit::singleline(&mut self.p.name).frame(false)
+                .desired_width(ui.available_width()).hint_text("Project name"));
+        });
+        ui.add_space(15.);
+        label(ui, "Sessions");
+        let active = self.p.draft.parent.as_ref()
+            .and_then(|id| self.p.assets.iter().rposition(|a| &a.id == id && a.recipe.is_some()))
+            .and_then(|i| lineage(&self.p.assets, i).first().copied());
+        // One row per existing generation lineage, newest variation first.
+        let mut roots = std::collections::HashSet::new();
+        let recent: Vec<_> = (0..self.p.assets.len()).rev().filter_map(|i| {
+            let root = *lineage(&self.p.assets, i).first()?;
+            roots.insert(root).then_some((root, i))
+        }).collect();
+        TopBottomPanel::bottom("creation-nav-footer")
+            .frame(Card::new().fill(NAV).inner_margin(Margin::symmetric(0, 8)))
+            .show_inside(ui, |ui| {
+                if ui.button(if self.ready { "ACE Step 1.5 · Local" } else { "Set up engine" }).clicked() {
+                    self.create.engine = true;
+                }
+                if self.dirty { ui.colored_label(DIM, "Unsaved project"); }
+            });
+        ScrollArea::vertical().id_salt("creation-sessions").auto_shrink([false, false]).show(ui, |ui| {
+            if recent.is_empty() { ui.colored_label(DIM, "No sessions yet"); }
+            for (root, latest) in recent {
+                let a = &self.p.assets[root];
+                let name = short(&a.name, 25);
+                if ui.add_enabled(!self.busy(),
+                    Button::new(RichText::new(name).color(if active == Some(root) && !self.create.songs { TEXT } else { DIM }))
+                        .min_size(vec2(ui.available_width(), 30.))
+                        .fill(if active == Some(root) && !self.create.songs { SURFACE } else { C::TRANSPARENT })
+                        .stroke(Stroke::NONE).corner_radius(6)).clicked()
+                {
+                    self.reuse(latest, "Refine");
+                }
+            }
+        });
+    }
+    fn songs_page(&mut self, ui: &mut Ui) {
+        let count = self.p.assets.iter().filter(|a| a.recipe.is_some()).count();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Your music").size(28.).strong());
+            label(ui, &format!("{count} tracks"));
+        });
+        ui.horizontal_wrapped(|ui| {
+            if pill(ui, "All songs", !self.create.favorites) { self.create.favorites = false; }
+            if pill(ui, "Favorites", self.create.favorites) { self.create.favorites = true; }
+            ui.add(TextEdit::singleline(&mut self.create.query).desired_width(220.).hint_text("Search music…"));
+        });
+        ui.separator();
+        self.creation_status(ui);
+        let mut scroll = ScrollArea::vertical().id_salt("music-library").auto_shrink([false, false]);
+        if std::mem::take(&mut self.create.reveal) { scroll = scroll.vertical_scroll_offset(0.); }
+        scroll.show(ui, |ui| self.history_ui(ui, count));
+    }
+    fn creation_status(&self, ui: &mut Ui) {
+        if let Some(job) = &self.job {
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.colored_label(ACCENT, &self.status);
+                label(ui, &format!("{} s", job.started.elapsed().as_secs()));
+            });
+        } else if self.error {
+            ui.colored_label(CORAL, &self.status);
+        }
+    }
+    fn compose_page(&mut self, ui: &mut Ui) {
+        let chain = self.p.draft.parent.as_ref()
+            .and_then(|id| self.p.assets.iter().rposition(|a| &a.id == id && a.recipe.is_some()))
+            .map(|i| lineage(&self.p.assets, i)).unwrap_or_default();
+        let generating = self.job.as_ref().is_some_and(|job| job.generating);
+        if chain.is_empty() && !generating {
+            ScrollArea::vertical().id_salt("compose-home").auto_shrink([false, false]).show(ui, |ui| {
+                ui.add_space((ui.available_height() * 0.16).clamp(34., 105.));
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new("Welcome back").size(42.).strong().color(TEXT));
+                    ui.label(RichText::new("What do you want to make today?").size(17.).color(DIM));
+                });
+                ui.add_space(24.);
+                centered(ui, 660., |ui| {
+                    self.prompt_card(ui, false);
+                    self.creation_status(ui);
+                });
+                ui.add_space(38.);
+                centered(ui, 960., |ui| self.starter_cards(ui));
+            });
+            return;
+        }
+        ui.horizontal(|ui| {
+            let title = chain.first().map(|&i| short(&self.p.assets[i].name, 65)).unwrap_or_else(|| "New session".into());
+            ui.label(RichText::new(title).size(20.).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Settings").clicked() { self.create.advanced_open = true; }
+            });
+        });
+        ui.separator();
+        TopBottomPanel::bottom("conversation-composer")
+            .frame(Card::new().fill(FLOOR).inner_margin(Margin::symmetric(0, 9)))
+            .show_inside(ui, |ui| {
+                centered(ui, 660., |ui| {
+                    self.prompt_card(ui, true);
+                    ui.vertical_centered(|ui| { ui.colored_label(DIM, RichText::new("Local AI can make mistakes.").size(12.)); });
+                });
+            });
+        let mut scroll = ScrollArea::vertical().id_salt("creation-conversation").auto_shrink([false, false]).stick_to_bottom(true);
+        if std::mem::take(&mut self.create.scroll_top) || std::mem::take(&mut self.create.reveal) {
+            scroll = scroll.vertical_scroll_offset(f32::MAX);
+        }
+        scroll.show(ui, |ui| centered(ui, 660., |ui| {
+            for (n, i) in chain.into_iter().enumerate() {
+                let r = self.p.assets[i].recipe.as_ref().unwrap();
+                let request = if r.request.is_empty() { r.prompt.clone() } else { r.request.clone() };
+                let caption = r.prompt.clone();
+                ui.add_space(14.);
+                self.request_bubble(ui, &request);
+                ui.add_space(10.);
+                label(ui, "MUSITHERA");
+                ui.push_id(("session-song", i), |ui| self.take_row(ui, i, n + 1));
+                if !caption.is_empty() && caption != request {
+                    ui.label(RichText::new(caption).size(14.).color(TEXT));
+                }
+                ui.add_space(16.);
+            }
+            if generating {
+                self.request_bubble(ui, &self.p.draft.prompt);
+                ui.add_space(12.);
+                label(ui, "MUSITHERA");
+            }
+            self.creation_status(ui);
+            ui.add_space(16.);
+        }));
+    }
+    fn request_bubble(&self, ui: &mut Ui, text: &str) {
+        if text.trim().is_empty() { return; }
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            let width = (ui.available_width() * 0.82).max(1.);
+            Card::new().fill(C::from_rgb(23, 61, 73)).corner_radius(12).inner_margin(12).show(ui, |ui| {
+                ui.set_max_width(width);
+                ui.label(RichText::new(text).size(15.).color(TEXT));
+            });
+        });
+    }
+    fn starter_cards(&mut self, ui: &mut Ui) {
+        ui.label(RichText::new("Try something new").size(20.).strong());
+        let columns = if ui.available_width() >= 600. { 4 } else { 2 };
+        let width = ((ui.available_width() - (columns as f32 - 1.) * 10.) / columns as f32).max(1.);
+        for (row, items) in STARTERS.chunks(columns).enumerate() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.;
+                for (col, (title, prompt)) in items.iter().enumerate() {
+                    let (rect, response) = ui.allocate_exact_size(vec2(width, (width * 1.12).clamp(108., 235.)), Sense::click());
+                    ui.painter().image(self.create.art[1 + row * columns + col].id(), rect,
+                        Rect::from_min_max(pos2(0.28, 0.), pos2(0.72, 1.)), C::WHITE);
+                    let footer = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 44.), rect.max);
+                    ui.painter().rect_filled(footer, 0., C::from_black_alpha(175));
+                    ui.painter().text(footer.left_center() + vec2(12., 0.), Align2::LEFT_CENTER,
+                        *title, FontId::proportional(17.), C::WHITE);
+                    if response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(*prompt).clicked() {
+                        self.p.draft.prompt = (*prompt).into();
+                        self.create.focus = true;
+                    }
+                }
+            });
+        }
+    }
+    fn prompt_card(&mut self, ui: &mut Ui, follow_up: bool) {
+        let busy = self.busy();
+        Card::new().fill(SURFACE).stroke(Stroke::new(1_f32, BORDER)).corner_radius(15)
+            .inner_margin(13).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let response = ui.add_enabled(!busy, TextEdit::multiline(&mut self.p.draft.prompt)
+                    .id_salt("conversation-prompt").desired_width(f32::INFINITY).desired_rows(2)
+                    .font(FontId::proportional(16.)).char_limit(4000).margin(6).frame(false)
+                    .hint_text(if follow_up { "Ask Producer…" } else { "Let's create…" }));
+                if std::mem::take(&mut self.create.focus) { response.request_focus(); }
+                let submit = response.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+                if self.p.draft.input.is_some() {
+                    ui.add_enabled_ui(!busy, |ui| self.source_ui(ui));
+                }
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        self.audio_picker(ui);
+                        if ui.small_button("Settings").on_hover_text("Advanced generation controls").clicked() {
+                            self.create.advanced_open = true;
+                        }
+                        if self.create.manual { label(ui, "Manual"); }
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        self.generate_button(ui);
+                    });
+                });
+                if submit && !busy { self.submit_creation(); }
+            });
+        if !self.ready {
+            ui.colored_label(DIM, "Set up the local engine to begin.");
+        } else if !self.create.manual && !self.root.join("checkpoints/acestep-5Hz-lm-0.6B/config.json").is_file() {
+            ui.colored_label(CORAL, "AI creation requires the local ACE Step 0.6B language model. Manual mode is available in Settings.");
         }
     }
     fn submit_creation(&mut self) {
@@ -323,84 +583,20 @@ impl Studio {
         }
     }
     fn generate_button(&mut self, ui: &mut Ui) {
-        if let Some(job) = &self.job
-            && job.generating
+        if let Some(job) = &self.job && job.generating {
+            if ui.button("Cancel").clicked() { job.stop.store(true, Relaxed); }
+            return;
+        }
+        let title = if !self.ready { "Set up engine" } else { "↑" };
+        let enabled = !self.busy() && (!self.ready || !self.p.draft.prompt.trim().is_empty());
+        if ui.add_enabled(enabled, Button::new(RichText::new(title).size(21.).strong().color(C::WHITE))
+            .min_size(vec2(39., 36.)).fill(ACCENT).corner_radius(12).stroke(Stroke::NONE))
+            .on_hover_text("Create song (Ctrl+Enter)").clicked()
         {
-            if ui.add_sized([ui.available_width(), 42.], Button::new("Cancel generation")).clicked() {
-                job.stop.store(true, Relaxed);
-            }
-            return;
+            self.submit_creation();
         }
-        let r = &self.p.draft;
-        let title = if !self.ready {
-            "Set up engine".to_owned()
-        } else {
-            if !self.create.manual { "Create song".to_owned() } else { match r.mode.as_str() {
-                "cover" => format!("Remix · {} take(s)", r.takes),
-                "repaint" => format!("Repaint · {} take(s)", r.takes),
-                _ => format!("Create {} {}", r.takes, if r.takes == 1 { "song" } else { "songs" }),
-            }}
-        };
-        ui.add_enabled_ui(!self.busy(), |ui| {
-            if ui.add_sized([ui.available_width(), 43.],
-                Button::new(RichText::new(title).strong().color(C::WHITE))
-                    .fill(ACCENT).corner_radius(8)).clicked()
-            {
-                self.submit_creation();
-            }
-        });
     }
-    fn composer(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            if ui.selectable_label(!self.create.manual, "AI creation").clicked() {
-                self.create.manual = false;
-                self.p.draft.mode = "text2music".into();
-                self.create.settings = false;
-            }
-            if ui.selectable_label(self.create.manual, "Advanced").clicked() {
-                self.create.manual = true;
-                self.create.settings = true;
-            }
-        });
-        if !self.create.manual {
-            ui.add_space(12.);
-            let parent = self.p.draft.parent.as_ref().and_then(|id| self.p.assets.iter().find(|a| &a.id == id));
-            if let Some(a) = parent {
-                ui.label(RichText::new("Continue creating").size(19.).strong());
-                ui.colored_label(DIM, format!("Based on {}", short(&a.name, 40)));
-                if let Some(r) = &a.recipe {
-                    if !r.request.is_empty() {
-                        label(ui, "PREVIOUS REQUEST");
-                        ui.label(short(&r.request, 180));
-                    }
-                    ui.colored_label(ACCENT, "Tell the AI what to change next.");
-                }
-                if ui.small_button("Start a new song").clicked() {
-                    self.p.draft = Recipe::default();
-                }
-            } else {
-                ui.label(RichText::new("What do you want to hear?").size(22.).strong());
-            }
-            ui.colored_label(DIM, "Describe a song in your own words. The local AI plans the music and generates it for you.");
-            let response = ui.add(TextEdit::multiline(&mut self.p.draft.prompt)
-                .id_salt("conversation-prompt")
-                .desired_width(f32::INFINITY).desired_rows(7)
-                .char_limit(4000).margin(10)
-                .hint_text(if self.p.draft.parent.is_some() { "Make it more energetic, add a guitar solo, change the mood…" } else { "Make a nostalgic electronic song with a warm melody and a powerful ending…" }));
-            if std::mem::take(&mut self.create.focus) {
-                response.request_focus();
-            }
-            let submit = response.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
-            if self.p.draft.input.is_some() {
-                self.source_ui(ui);
-            }
-            self.audio_picker(ui);
-            if !self.root.join("checkpoints/acestep-5Hz-lm-0.6B/config.json").is_file() {
-                ui.colored_label(CORAL, "Install the ACE Step 0.6B language model to use AI creation, or switch to Advanced for direct generation.");
-            }
-            if submit { self.submit_creation(); }
-            return;
-        }
+    fn manual_composer(&mut self, ui: &mut Ui) {
         let r = &mut self.p.draft;
         ui.horizontal_wrapped(|ui| {
             for mode in ["text2music", "cover", "repaint"] {
@@ -702,6 +898,7 @@ impl Studio {
                                     .truncate().sense(Sense::click())).on_hover_cursor(CursorIcon::PointingHand).clicked()
                             {
                                 self.create.select_new_take(i);
+                                self.create.songs = true;
                             }
                             label(ui, &duration[..5]);
                         });
@@ -890,6 +1087,7 @@ impl Studio {
         ui.horizontal(|ui| {
             if self.cover_art(ui, i, 38.).clicked() {
                 self.create.details = Some(i);
+                self.create.songs = true;
             }
             ui.allocate_ui_with_layout(vec2(185., 35.), Layout::top_down(Align::Min), |ui| {
                 ui.add(Label::new(RichText::new(title).strong()).truncate());
@@ -901,7 +1099,7 @@ impl Studio {
             {
                 self.play_take(j, 0.);
             }
-            if ui.add_sized([40., 32.], Button::new(if playing { "Ⅱ" } else { "▶" }).fill(ACCENT)).clicked() {
+            if ui.add_sized([40., 32.], Button::new(RichText::new(if playing { "Ⅱ" } else { "▶" }).color(NAV)).fill(C::WHITE).corner_radius(16)).clicked() {
                 self.toggle_take(i);
             }
             if ui.button("▶|").on_hover_text("Next song").clicked()
@@ -913,11 +1111,19 @@ impl Studio {
             let width = (ui.available_width() - 265.).max(35.);
             let (rect, seek) = ui.allocate_exact_size(vec2(width, 24.), Sense::click());
             let track = Rect::from_center_size(rect.center(), vec2(width, 4.));
-            ui.painter().rect_filled(track, 2., BORDER);
             let progress = (position / duration).clamp(0., 1.) as f32;
-            let end = track.left() + width * progress;
-            ui.painter().rect_filled(Rect::from_min_max(track.min, pos2(end, track.bottom())), 2., ACCENT);
-            ui.painter().circle_filled(pos2(end, track.center().y), 5., ACCENT);
+            let peaks = &self.p.assets[i].sound.peaks;
+            let bars = ((width / 3.).floor() as usize).clamp(1, 240).min(peaks.len());
+            for j in 0..bars {
+                let start = j * peaks.len() / bars;
+                let end = (j + 1) * peaks.len() / bars;
+                let peak = peaks[start..end].iter().copied().fold(0_f32, f32::max);
+                let fraction = (j as f32 + 0.5) / bars as f32;
+                let x = track.left() + fraction * width;
+                let half = (peak.clamp(0., 1.) * 10.).max(1.5);
+                ui.painter().line_segment([pos2(x, rect.center().y - half), pos2(x, rect.center().y + half)],
+                    Stroke::new(1.5_f32, if fraction <= progress { ACCENT } else { BORDER }));
+            }
             if seek.on_hover_cursor(CursorIcon::PointingHand).clicked()
                 && let Some(pt) = ui.input(|inp| inp.pointer.interact_pos())
             {
@@ -931,6 +1137,7 @@ impl Studio {
             label(ui, &time(duration)[..5]);
             if ui.small_button("Details").clicked() {
                 self.create.details = Some(i);
+                self.create.songs = true;
             }
             self.volume_ui(ui);
         });
