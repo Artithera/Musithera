@@ -122,7 +122,7 @@ pub fn generate(
         "vocal_language":r.language,"keyscale":r.key,"duration":duration,"seed":r.seed,
         "inference_steps":r.steps,"shift":r.shift,"audio_cover_strength":r.strength,
         "repainting_start":range[0],"repainting_end":range[1],"repaint_strength":r.strength,
-        "takes":r.takes,"cpu":cpu,"auto_plan":r.auto_plan,"timesignature":r.timesignature
+        "takes":r.takes,"cpu":cpu,"auto_plan":r.auto_plan,"user_query":r.request,"timesignature":r.timesignature
     });
     fs::write(dir.join("request.json"), serde_json::to_vec(&payload)?)?;
     let log = dir.join("engine.log");
