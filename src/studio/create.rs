@@ -126,10 +126,28 @@ fn centered(ui: &mut Ui, max: f32, content: impl FnOnce(&mut Ui)) {
     });
 }
 fn nav_button(ui: &mut Ui, text: &str, active: bool) -> bool {
-    ui.add_sized([ui.available_width(), 33.],
-        Button::new(RichText::new(text).color(if active { TEXT } else { DIM }))
-            .fill(if active { SURFACE } else { C::TRANSPARENT })
-            .stroke(Stroke::NONE).corner_radius(6)).clicked()
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 33.), Sense::click());
+    if active || response.hovered() {
+        ui.painter().rect_filled(rect, 6., if active { SURFACE } else { C::from_rgb(27, 28, 34) });
+    }
+    ui.painter().text(rect.left_center() + vec2(10., 0.), Align2::LEFT_CENTER,
+        text, FontId::proportional(14.), if active || response.hovered() { TEXT } else { DIM });
+    response.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+fn creation_style(ui: &mut Ui) {
+    let v = &mut ui.style_mut().visuals;
+    v.panel_fill = FLOOR;
+    v.window_fill = FLOOR;
+    v.extreme_bg_color = NAV;
+    v.selection.bg_fill = C::from_rgb(25, 76, 88);
+    v.selection.stroke = Stroke::new(1_f32, ACCENT);
+    v.widgets.inactive.weak_bg_fill = SURFACE;
+    v.widgets.hovered.weak_bg_fill = C::from_rgb(52, 54, 64);
+    v.widgets.active.weak_bg_fill = C::from_rgb(29, 80, 95);
+    for widget in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+        widget.bg_stroke = Stroke::NONE;
+        widget.corner_radius = CornerRadius::same(7);
+    }
 }
 fn settings(ui: &mut Ui, r: &mut Recipe) {
     ui.separator();
@@ -208,6 +226,10 @@ impl Studio {
         self.info("Added to a new track at the playhead");
     }
     fn reuse(&mut self, i: usize, action: &str) {
+        if self.busy() {
+            self.fail("Finish the current task before changing the creation draft");
+            return;
+        }
         let a = &self.p.assets[i];
         let mut r = a.recipe.clone().unwrap_or_default();
         r.parent = Some(a.id.clone());
@@ -267,10 +289,10 @@ impl Studio {
             .exact_width(196.)
             .resizable(false)
             .frame(Card::new().fill(NAV).inner_margin(12))
-            .show(ctx, |ui| self.creation_nav(ui));
+            .show(ctx, |ui| { creation_style(ui); self.creation_nav(ui); });
         TopBottomPanel::bottom("creation-player")
             .frame(Card::new().fill(FLOOR).stroke(Stroke::new(1_f32, BORDER)).inner_margin(Margin::symmetric(12, 9)))
-            .show(ctx, |ui| self.player_ui(ui));
+            .show(ctx, |ui| { creation_style(ui); self.player_ui(ui); });
         if self.create.songs
             && let Some(i) = self.create.details.filter(|&i| self.p.assets.get(i).is_some_and(|a| a.recipe.is_some()))
         {
@@ -279,11 +301,12 @@ impl Studio {
                 .width_range(220.0..=310.0)
                 .resizable(true)
                 .frame(Card::new().fill(FLOOR).inner_margin(14))
-                .show(ctx, |ui| self.take_details(ui, i));
+                .show(ctx, |ui| { creation_style(ui); self.take_details(ui, i); });
         }
         CentralPanel::default()
-            .frame(Card::new().fill(FLOOR).inner_margin(18).corner_radius(10))
+            .frame(Card::new().fill(FLOOR).inner_margin(18).outer_margin(Margin::symmetric(5, 4)).corner_radius(10))
             .show(ctx, |ui| {
+                creation_style(ui);
                 if self.create.songs {
                     self.songs_page(ui);
                 } else {
@@ -300,11 +323,13 @@ impl Studio {
         }
         if self.create.advanced_open && !self.editor {
             let mut open = true;
+            let was_busy = self.busy();
             Window::new("Creation settings").open(&mut open)
                 .collapsible(false).default_width(470.).max_width(560.)
                 .vscroll(true)
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
+                    creation_style(ui);
+                    ui.add_enabled_ui(!self.busy(), |ui| {
                         if ui.selectable_label(!self.create.manual, "AI creation").clicked() {
                             self.create.manual = false;
                             self.p.draft.mode = "text2music".into();
@@ -316,11 +341,12 @@ impl Studio {
                     });
                     if self.create.manual {
                         ui.add_enabled_ui(!self.busy(), |ui| self.manual_composer(ui));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.generate_button(ui));
                     } else {
                         ui.colored_label(DIM, "AI creation chooses the musical parameters for you. Select Manual to control them yourself.");
                     }
                 });
-            self.create.advanced_open = open;
+            self.create.advanced_open = open && (was_busy || !self.busy());
         }
     }
     fn new_creation(&mut self) {
@@ -346,9 +372,9 @@ impl Studio {
             self.new_creation();
         }
         ui.add_space(8.);
-        if nav_button(ui, "Compose", !self.create.songs) { self.create.songs = false; }
-        if nav_button(ui, "Songs", self.create.songs) { self.create.songs = true; }
-        if nav_button(ui, "Editor", false) { self.workspace(true); }
+        if nav_button(ui, "＋  Compose", !self.create.songs) { self.create.songs = false; }
+        if nav_button(ui, "♪   Songs", self.create.songs) { self.create.songs = true; }
+        if nav_button(ui, "▤   Editor", false) { self.workspace(true); }
         ui.add_enabled_ui(!self.busy(), |ui| {
             ui.menu_button("Project", |ui| {
                 if ui.button("New project").clicked() && self.switch_ok() {
@@ -521,8 +547,9 @@ impl Studio {
                 ui.spacing_mut().item_spacing.x = 10.;
                 for (col, (title, prompt)) in items.iter().enumerate() {
                     let (rect, response) = ui.allocate_exact_size(vec2(width, (width * 1.12).clamp(108., 235.)), Sense::click());
-                    ui.painter().image(self.create.art[1 + row * columns + col].id(), rect,
-                        Rect::from_min_max(pos2(0.28, 0.), pos2(0.72, 1.)), C::WHITE);
+                    Image::new((self.create.art[1 + row * columns + col].id(), rect.size()))
+                        .uv(Rect::from_min_max(pos2(0.28, 0.), pos2(0.72, 1.)))
+                        .corner_radius(10).paint_at(ui, rect);
                     let footer = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 44.), rect.max);
                     ui.painter().rect_filled(footer, 0., C::from_black_alpha(175));
                     ui.painter().text(footer.left_center() + vec2(12., 0.), Align2::LEFT_CENTER,
@@ -1089,7 +1116,8 @@ impl Studio {
                 self.create.details = Some(i);
                 self.create.songs = true;
             }
-            ui.allocate_ui_with_layout(vec2(185., 35.), Layout::top_down(Align::Min), |ui| {
+            let title_width = (ui.available_width() * 0.20).clamp(80., 185.);
+            ui.allocate_ui_with_layout(vec2(title_width, 35.), Layout::top_down(Align::Min), |ui| {
                 ui.add(Label::new(RichText::new(title).strong()).truncate());
                 label(ui, "ACE Step 1.5");
             });
@@ -1141,5 +1169,26 @@ impl Studio {
             }
             self.volume_ui(ui);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_lineage_follows_generated_parents_and_ignores_invalid_links() {
+        let root = Asset::from_frames("Root".into(), vec![[0.1; 2]; 256], Some(Recipe::default())).unwrap();
+        let mut recipe = Recipe::default();
+        recipe.parent = Some(root.id.clone());
+        let variation = Asset::from_frames("Variation".into(), vec![[0.2; 2]; 256], Some(recipe)).unwrap();
+        let imported = Asset::from_frames("Import".into(), vec![[0.3; 2]; 256], None).unwrap();
+        let mut assets = vec![root, variation, imported];
+        assert_eq!(lineage(&assets, 1), vec![0, 1]);
+        assert!(lineage(&assets, 2).is_empty());
+        assert!(lineage(&assets, 99).is_empty());
+        let own_id = assets[1].id.clone();
+        assets[1].recipe.as_mut().unwrap().parent = Some(own_id);
+        assert_eq!(lineage(&assets, 1), vec![1]);
     }
 }
