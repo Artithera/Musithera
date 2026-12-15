@@ -36,6 +36,7 @@ pub(super) struct CreateView {
     playing: Option<usize>,
     position: f64,
     settings: bool,
+    pub(super) manual: bool,
     scroll_top: bool,
 }
 impl CreateView {
@@ -190,7 +191,15 @@ impl Studio {
         }
         self.create.focus = true;
         self.create.scroll_top = true;
-        self.create.settings = action == "Reuse";
+        self.create.settings = matches!(action, "Reuse" | "Remix" | "Repaint");
+        self.create.manual = self.create.settings;
+        if action == "Refine" {
+            self.p.draft.mode = "text2music".into();
+            self.p.draft.input = None;
+            self.p.draft.marked = None;
+            self.p.draft.prompt.clear();
+            self.p.draft.title.clear();
+        }
         self.info(if action == "Reuse" {
             "Settings and seed restored"
         } else {
@@ -234,6 +243,7 @@ impl Studio {
                         if ui.small_button("Clear").clicked() {
                             self.p.draft = Recipe::default();
                             self.create.settings = false;
+                            self.create.manual = false;
                         }
                     });
                 });
@@ -325,11 +335,11 @@ impl Studio {
         let title = if !self.ready {
             "Set up engine".to_owned()
         } else {
-            match r.mode.as_str() {
+            if !self.create.manual { "Create song".to_owned() } else { match r.mode.as_str() {
                 "cover" => format!("Remix · {} take(s)", r.takes),
                 "repaint" => format!("Repaint · {} take(s)", r.takes),
                 _ => format!("Create {} {}", r.takes, if r.takes == 1 { "song" } else { "songs" }),
-            }
+            }}
         };
         ui.add_enabled_ui(!self.busy(), |ui| {
             if ui.add_sized([ui.available_width(), 43.],
@@ -341,6 +351,49 @@ impl Studio {
         });
     }
     fn composer(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(!self.create.manual, "AI creation").clicked() {
+                self.create.manual = false;
+                self.p.draft.mode = "text2music".into();
+                self.create.settings = false;
+            }
+            if ui.selectable_label(self.create.manual, "Advanced").clicked() {
+                self.create.manual = true;
+                self.create.settings = true;
+            }
+        });
+        if !self.create.manual {
+            ui.add_space(12.);
+            let parent = self.p.draft.parent.as_ref().and_then(|id| self.p.assets.iter().find(|a| &a.id == id));
+            if let Some(a) = parent {
+                ui.label(RichText::new("Continue creating").size(19.).strong());
+                ui.colored_label(DIM, format!("Based on {}", short(&a.name, 40)));
+                if ui.small_button("Start a new song").clicked() {
+                    self.p.draft = Recipe::default();
+                }
+            } else {
+                ui.label(RichText::new("What do you want to hear?").size(22.).strong());
+            }
+            ui.colored_label(DIM, "Describe a song in your own words. The local AI plans the music and generates it for you.");
+            let response = ui.add(TextEdit::multiline(&mut self.p.draft.prompt)
+                .id_salt("conversation-prompt")
+                .desired_width(f32::INFINITY).desired_rows(7)
+                .char_limit(4000).margin(10)
+                .hint_text("Make a nostalgic electronic song with a warm melody and a powerful ending…"));
+            if std::mem::take(&mut self.create.focus) {
+                response.request_focus();
+            }
+            let submit = response.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+            if self.p.draft.input.is_some() {
+                self.source_ui(ui);
+            }
+            self.audio_picker(ui);
+            if !self.root.join("checkpoints/acestep-5Hz-lm-0.6B/config.json").is_file() {
+                ui.colored_label(CORAL, "Install the ACE Step 0.6B language model to use AI creation, or switch to Advanced for direct generation.");
+            }
+            if submit { self.submit_creation(); }
+            return;
+        }
         let r = &mut self.p.draft;
         ui.horizontal_wrapped(|ui| {
             for mode in ["text2music", "cover", "repaint"] {
@@ -728,12 +781,18 @@ impl Studio {
                 self.edit_take(i);
             }
             ui.separator();
+            if !r.request.is_empty() {
+                label(ui, "YOUR REQUEST");
+                ui.label(&r.request);
+                ui.separator();
+            }
             label(ui, "STYLE OF MUSIC");
             ui.label(&r.prompt);
             ui.separator();
             label(ui, "GENERATION SETTINGS");
             ui.label(format!("{} BPM · {} steps", r.bpm, r.steps));
             ui.label(format!("Seed {} · Shift {}", r.seed, r.shift));
+            if !r.timesignature.is_empty() { ui.label(format!("Time signature: {}", r.timesignature)); }
             if !r.key.is_empty() { ui.label(format!("Key: {}", r.key)); }
             if !r.instrumental {
                 ui.separator();
@@ -801,6 +860,7 @@ impl Studio {
                 if ui.button("Stop").clicked() {
                     self.preview = None;
                 }
+                self.volume_ui(ui);
             });
             return;
         }
@@ -808,6 +868,7 @@ impl Studio {
             ui.horizontal(|ui| {
                 ui.colored_label(DIM, "Nothing playing");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.volume_ui(ui);
                     label(ui, "Local playback");
                 });
             });
@@ -842,7 +903,7 @@ impl Studio {
                 self.play_take(j, 0.);
             }
             label(ui, &time(position)[..5]);
-            let width = (ui.available_width() - 106.).max(35.);
+            let width = (ui.available_width() - 265.).max(35.);
             let (rect, seek) = ui.allocate_exact_size(vec2(width, 24.), Sense::click());
             let track = Rect::from_center_size(rect.center(), vec2(width, 4.));
             ui.painter().rect_filled(track, 2., BORDER);
@@ -864,6 +925,7 @@ impl Studio {
             if ui.small_button("Details").clicked() {
                 self.create.details = Some(i);
             }
+            self.volume_ui(ui);
         });
     }
 }
