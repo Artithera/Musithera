@@ -13,6 +13,9 @@ pub const RATE: u32 = 48000;
 pub const MAX_SECONDS: f64 = 3600.;
 pub const MAX_FRAMES: usize = RATE as usize * 60 * 30;
 pub type Frame = [f32; 2];
+pub fn unix_seconds() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
 pub fn frames(sec: f64) -> usize {
     (sec * RATE as f64).round() as usize
 }
@@ -299,6 +302,10 @@ impl Track {
 pub struct ChatTurn {
     pub request: String,
     #[serde(default)]
+    pub submitted_at: u64,
+    #[serde(default)]
+    pub finished_at: u64,
+    #[serde(default)]
     pub stages: Vec<String>,
     #[serde(default)]
     pub takes: Vec<usize>,
@@ -429,7 +436,7 @@ impl Project {
             chat.name = request.lines().next().unwrap_or("New session").chars().take(64).collect();
         }
         chat.turns.push(ChatTurn {
-            request, stages: vec!["Preparing your request".into()], pending: true, ..Default::default()
+            request, submitted_at: unix_seconds(), stages: vec!["Preparing your request".into()], pending: true, ..Default::default()
         });
     }
     pub fn current_turn_mut(&mut self) -> Option<&mut ChatTurn> {

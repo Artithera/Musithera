@@ -11,7 +11,7 @@ An approval with edits authorizes only the amended plan. Do not ask for repeated
 
 ## Product direction
 
-Musithera is a native, local-first Windows AI music creation application written in Rust. Compose is the primary experience, Songs is the separate music library, and Editor is the secondary audio workstation. Keep existing editing capabilities while making music creation simple and visually coherent. No web server or account is required.
+Musithera is a native, local-first Windows AI music creation application written in Rust. Home is the dashboard, Chat is the primary music creation experience, Songs is the library, and Editor is the audio workstation. Follow the approved charcoal and violet visual references through the shared theme. Keep existing editing capabilities while making music creation simple and visually coherent. No web server or account is required.
 
 ## Load relevant context
 
@@ -19,7 +19,7 @@ Read the following flat documents according to the task. They are repository gui
 
 - [.agents/workflow.md](.agents/workflow.md): approval, investigation, implementation, commits, verification and reporting. Read for every implementation task.
 - [.agents/architecture.md](.agents/architecture.md): source map, application state, persistence, audio and inference invariants. Read for application code or build changes.
-- [.agents/design.md](.agents/design.md): Compose, Songs, Editor, interaction and progress feedback conventions. Read for UI or UX changes.
+- [.agents/design.md](.agents/design.md): Home, Chat, Songs, Editor, interaction and progress feedback conventions. Read for UI or UX changes.
 
 Inspect the current branch and actual source before changing code. Treat documentation as orientation, not proof of the current implementation. Follow any more specific nested AGENTS.md when present.
 

@@ -1,83 +1,9 @@
 use super::*;
 use egui::{Color32 as C, Frame as BoxFrame, *};
+use super::icons::{self, Glyph};
 
-// Shared visual tokens for Compose, Songs and the editor.
-pub(super) const NAV: C = C::from_rgb(10, 10, 13);
-pub(super) const FLOOR: C = C::from_rgb(23, 24, 32);
-pub(super) const SURFACE: C = C::from_rgb(39, 39, 46);
-pub(super) const BORDER: C = C::from_rgb(53, 54, 63);
-pub(super) const ACCENT: C = C::from_rgb(29, 156, 178);
-pub(super) const WELL: C = C::from_rgb(18, 19, 25);
-pub(super) const LINE: C = BORDER;
-pub(super) const MINT: C = ACCENT;
-pub(super) const TEXT: C = C::from_rgb(239, 240, 245);
-pub(super) const DIM: C = C::from_rgb(156, 157, 170);
-pub(super) const CORAL: C = C::from_rgb(255, 126, 126);
-pub(super) fn tint(t: usize) -> C {
-    [
-        MINT,
-        C::from_rgb(168, 158, 255),
-        C::from_rgb(247, 161, 119),
-        C::from_rgb(105, 186, 255),
-        C::from_rgb(240, 138, 193),
-        C::from_rgb(211, 218, 116),
-    ][t % 6]
-}
-pub(super) fn style(ctx: &Context) {
-    let mut v = Visuals::dark();
-    v.panel_fill = NAV;
-    v.window_fill = FLOOR;
-    v.extreme_bg_color = NAV;
-    v.override_text_color = Some(TEXT);
-    v.selection.bg_fill = C::from_rgb(25, 76, 88);
-    v.selection.stroke = Stroke::new(1_f32, ACCENT);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1_f32, BORDER);
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1_f32, DIM);
-    for w in [
-        &mut v.widgets.inactive,
-        &mut v.widgets.hovered,
-        &mut v.widgets.active,
-        &mut v.widgets.open,
-    ] {
-        w.corner_radius = CornerRadius::same(7);
-        w.bg_stroke = Stroke::NONE;
-    }
-    v.widgets.inactive.weak_bg_fill = SURFACE;
-    v.widgets.hovered.weak_bg_fill = C::from_rgb(52, 54, 64);
-    v.widgets.active.weak_bg_fill = C::from_rgb(29, 80, 95);
-    v.widgets.open.weak_bg_fill = SURFACE;
-    v.slider_trailing_fill = true;
-    ctx.set_visuals(v);
-    ctx.style_mut(|s| {
-        s.spacing.item_spacing = vec2(8., 9.);
-        s.spacing.button_padding = vec2(10., 6.);
-        s.spacing.interact_size = vec2(36., 26.);
-        s.spacing.slider_width = 114.;
-        s.text_styles.insert(TextStyle::Body, FontId::proportional(14.));
-        s.text_styles.insert(TextStyle::Button, FontId::proportional(13.));
-    });
-}
-pub(super) fn card() -> BoxFrame {
-    BoxFrame::new().fill(FLOOR).corner_radius(10)
-        .outer_margin(Margin::symmetric(4, 4)).inner_margin(12)
-}
-pub(super) fn label(ui: &mut Ui, s: &str) {
-    ui.label(RichText::new(s).size(12.).color(DIM).strong());
-}
-pub(super) fn primary(ui: &mut Ui, text: &str, size: Vec2) -> bool {
-    ui.add_sized(
-        size,
-        Button::new(RichText::new(text).strong().size(14.).color(C::WHITE))
-            .fill(ACCENT)
-            .stroke(Stroke::NONE)
-            .corner_radius(8),
-    )
-    .clicked()
-}
-pub(super) fn time(sec: f64) -> String {
-    let ms = (sec * 1000.).round() as usize;
-    format!("{:02}:{:02}.{:03}", ms / 60000, ms / 1000 % 60, ms % 1000)
-}
+pub(super) use super::theme::*;
+
 fn section(ui: &mut Ui, title: &str) {
     ui.add_space(5.);
     ui.label(RichText::new(title).size(15.).strong());
@@ -107,6 +33,7 @@ impl Studio {
                 self.transport_ui(ui);
                 self.editor_status(ui);
             });
+        if self.editor_inspector {
         SidePanel::right("editor-inspector")
             .resizable(true)
             .default_width(300.)
@@ -163,9 +90,20 @@ impl Studio {
                         }
                     });
             });
+        }
         CentralPanel::default().frame(card()).show(ctx, |ui| {
             self.editor_header(ui);
-            if self.mixer {
+            if self.master_view {
+                TopBottomPanel::bottom("editor-master").frame(BoxFrame::new().fill(SURFACE).inner_margin(14))
+                    .show_inside(ui, |ui| {
+                        ui.label(RichText::new("Master output").strong().size(17.));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.add(Slider::new(&mut self.p.master, -60.0..=12.).suffix(" dB").text("Gain"));
+                            ui.add(ProgressBar::new(self.meter.clamp(0., 1.)).desired_width(150.).fill(MINT));
+                            label(ui, "48 kHz · Stereo");
+                        });
+                    });
+            } else if self.mixer {
                 TopBottomPanel::bottom("mix").resizable(true)
                     .height_range(156.0..=300.0).default_height(190.)
                     .frame(BoxFrame::new().fill(WELL).corner_radius(10)
@@ -178,36 +116,62 @@ impl Studio {
                 self.timeline(ui);
             }
         });
+        self.settings_window(ctx);
     }
     fn editor_header(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Editor").size(25.).strong());
-            label(ui, &format!("{} tracks", self.p.tracks.len()));
-        });
+        ui.add_space(4.);
+        label(ui, "PROJECTS / EDITOR");
         ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(!self.busy() && self.rec.is_none(), |ui| {
-                if ui.button("Import audio").on_hover_text("Ctrl I").clicked() {
-                    self.pick_audio();
-                }
-                if ui.button("Save").on_hover_text("Ctrl S").clicked() {
-                    self.save(false);
-                }
-            });
+            ui.add(TextEdit::singleline(&mut self.p.name).font(FontId::proportional(25.))
+                .frame(false).desired_width((ui.available_width()*0.43).clamp(110., 350.)));
+            if !self.dirty && !self.save_due && self.recovery.is_none() {
+                ui.colored_label(MINT, "✓ All changes saved");
+            } else { label(ui, "Saving project…"); }
             ui.add_enabled_ui(!self.busy(), |ui| {
-                ui.menu_button(RichText::new("Export").strong().color(ACCENT), |ui| {
+                ui.menu_button(RichText::new("Export").strong().color(LAVENDER), |ui| {
                     for (i, title) in ["Full mix", "Marked range", "Separate tracks"].iter().enumerate() {
-                        if ui.button(*title).clicked() {
-                            self.export(i == 1, i == 2);
-                            ui.close_menu();
-                        }
+                        if ui.button(*title).clicked() { self.export(i == 1, i == 2); ui.close_menu(); }
                     }
                     label(ui, "WAV · 24 bit · 48 kHz");
                 });
             });
+            if primary(ui, if self.playback.is_some() { "Pause" } else { "Play" }, vec2(76.,32.)) { self.toggle(); }
+        });
+        ui.add_space(8.);
+        ui.horizontal_wrapped(|ui| {
+            for (i, name) in ["Arrangement", "Piano roll", "Mixer", "Master"].iter().enumerate() {
+                let active = match i {
+                    0 => !self.roll && !self.mixer && !self.master_view,
+                    1 => self.roll,
+                    2 => self.mixer && !self.master_view && !self.roll,
+                    _ => self.master_view,
+                };
+                if ui.add(Button::new(RichText::new(*name).color(if active { LAVENDER } else { DIM }).strong())
+                    .fill(if active { SELECTED } else { FLOOR }).min_size(vec2(82.,33.))).clicked() {
+                    self.roll = i == 1;
+                    self.mixer = i == 2;
+                    self.master_view = i == 3;
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.toggle_value(&mut self.editor_inspector, "Inspector");
+            });
+        });
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!self.busy() && self.rec.is_none(), |ui| {
+                if ui.button("Import audio").on_hover_text("Ctrl I").clicked() { self.pick_audio(); }
+                if ui.button("Save as…").clicked() { self.save(true); }
+            });
             ui.separator();
-            if ui.selectable_label(!self.roll, "Arrangement").clicked() { self.roll = false; }
-            if ui.selectable_label(self.roll, "Piano roll").clicked() { self.roll = true; }
-            ui.toggle_value(&mut self.mixer, "Mixer");
+            ui.add_enabled_ui(self.selected.is_some() && !self.busy(), |ui| {
+                if icons::button(ui, Glyph::Scissors, "Split at playhead (S)", vec2(33.,30.), C::TRANSPARENT).clicked() { self.edit(Key::S); }
+                if icons::button(ui, Glyph::Copy, "Duplicate clip (Ctrl+D)", vec2(33.,30.), C::TRANSPARENT).clicked() { self.edit(Key::D); }
+                if icons::button(ui, Glyph::Trash, "Remove clip (Delete)", vec2(33.,30.), C::TRANSPARENT).clicked() { self.edit(Key::Delete); }
+            });
+            ui.separator();
+            if ui.button("Quick AI").clicked() { self.tab = Tab::Create; self.editor_inspector = true; }
+            if ui.button("Library").clicked() { self.tab = Tab::Library; self.editor_inspector = true; }
         });
         ui.add_space(4.);
         ui.separator();
@@ -575,7 +539,7 @@ impl Studio {
             }
         }
         ui.checkbox(&mut self.cpu, "Use CPU only");
-        ui.label("The engine loads when generation starts and releases memory when the job finishes. Only select a trusted local installation.");
+        ui.label("The local runtime can reuse warm models between requests. Models are released under memory pressure or after inactivity. Only select a trusted installation.");
         ui.separator();
         section(ui, "Keyboard");
         for s in [
@@ -593,34 +557,35 @@ impl Studio {
     }
     fn transport_ui(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui.button("■").on_hover_text("Stop and rewind").clicked() {
-                self.playback = None;
-                self.preview = None;
-                self.seek(0.);
-                self.view = 0.;
+            ui.add_enabled_ui(!self.undo.is_empty() && !self.busy(), |ui| {
+                if icons::button(ui, Glyph::Undo, "Undo", vec2(33.,32.), C::TRANSPARENT).clicked() { self.history(false); }
+            });
+            ui.add_enabled_ui(!self.redo.is_empty() && !self.busy(), |ui| {
+                if icons::button(ui, Glyph::Redo, "Redo", vec2(33.,32.), C::TRANSPARENT).clicked() { self.history(true); }
+            });
+            ui.separator();
+            if icons::button(ui, Glyph::SkipBack, "Return to start", vec2(33.,32.), C::TRANSPARENT).clicked() {
+                self.seek(0.); self.view = 0.;
             }
-            if ui.add_sized([44., 32.],
-                Button::new(RichText::new(if self.playback.is_some() || self.preview.is_some() { "Ⅱ" } else { "▶" })
-                    .color(NAV).strong()).fill(C::WHITE).corner_radius(16).stroke(Stroke::NONE))
-                .on_hover_text("Play / pause (Space)").clicked()
-            {
-                self.toggle();
+            if icons::button(ui, Glyph::Stop, "Stop and rewind", vec2(33.,32.), C::TRANSPARENT).clicked() {
+                self.playback = None; self.preview = None; self.seek(0.); self.view = 0.;
             }
-            let recording = self.rec.as_ref().map(|r| r.started.elapsed().as_secs());
-            if ui.button(RichText::new(recording.map_or("● Rec".into(), |s| format!("■ {s}s"))).color(CORAL))
-                .on_hover_text("Record the default input").clicked()
-            {
-                self.record();
+            if icons::button(ui, if self.playback.is_some() || self.preview.is_some() { Glyph::Pause } else { Glyph::Play },
+                "Play / pause (Space)", vec2(45.,40.), ACCENT).clicked() { self.toggle(); }
+            if icons::button(ui, Glyph::SkipNext, "Seek to end", vec2(33.,32.), C::TRANSPARENT).clicked() {
+                self.seek(self.p.length()); self.view = (self.cursor - 3.).max(0.);
             }
-            ui.toggle_value(&mut self.repeat, "Loop").on_hover_text("Repeat the marked range");
-            ui.label(RichText::new(time(self.cursor)).monospace().size(17.).color(TEXT));
+            ui.label(RichText::new(time(self.cursor)).monospace().size(16.).color(TEXT));
             label(ui, &format!("/ {}", time(self.p.length())));
             ui.separator();
-            if ui.add_enabled(!self.undo.is_empty(), Button::new("Undo")).clicked() { self.history(false); }
-            if ui.add_enabled(!self.redo.is_empty(), Button::new("Redo")).clicked() { self.history(true); }
+            let recording = self.rec.as_ref().map(|r| r.started.elapsed().as_secs());
+            if ui.button(RichText::new(recording.map_or("● Rec".into(), |s| format!("■ {s}s"))).color(CORAL))
+                .on_hover_text("Record the default input").clicked() { self.record(); }
+            ui.toggle_value(&mut self.repeat, "Loop").on_hover_text("Repeat the marked range");
             ui.horizontal(|ui| {
-                label(ui, "Volume");
-                ui.spacing_mut().slider_width = 80.;
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(17.), Sense::hover());
+                icons::draw(ui.painter(), r, Glyph::Volume, DIM);
+                ui.spacing_mut().slider_width = 82.;
                 self.volume_ui(ui);
             });
         });

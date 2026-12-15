@@ -1,8 +1,8 @@
 use super::{panels::*, *};
 use egui::{Color32 as C, Frame as BoxFrame, *};
 
-const HEADER: f32 = 148.;
-const HEIGHT: f32 = 92.;
+const HEADER: f32 = 204.;
+const HEIGHT: f32 = 76.;
 fn quantize(sec: f64, grid: f64) -> f64 {
     if grid == 0. {
         sec
@@ -19,7 +19,7 @@ fn waveform(painter: &Painter, rect: Rect, c: &Clip, a: &Asset, color: C) {
     let block = sec_per_px * c.rate * RATE as f64 / 256.;
     let peaks = &a.sound.peaks;
     let scale = 10_f32.powf(c.gain / 20.);
-    let center = rect.center().y + 8.;
+    let center = rect.center().y + 7.;
     let mut x = bounds.left();
     while x < bounds.right() {
         let t = (x - rect.left()) as f64 * sec_per_px;
@@ -35,7 +35,7 @@ fn waveform(painter: &Painter, rect: Rect, c: &Clip, a: &Asset, color: C) {
             let peak = peaks[start..end].iter().copied().fold(0., f32::max);
             let fade =
                 (t / c.fade_in.max(1e-9)).min(1.) * ((c.len - t) / c.fade_out.max(1e-9)).min(1.);
-            let h = 1. + (peak * scale * fade as f32).clamp(0., 1.) * 25.;
+            let h = 1. + (peak * scale * fade as f32).clamp(0., 1.) * (rect.height() * 0.31).max(1.);
             painter.line_segment(
                 [pos2(x, center - h), pos2(x, center + h)],
                 Stroke::new(1.45_f32, color),
@@ -51,7 +51,7 @@ impl Studio {
             .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if primary(ui, "+ Track", vec2(86., 30.)) {
+                    if primary(ui, "+ Add track", vec2(105., 30.)) {
                         self.track = Some(self.p.tracks.len());
                         self.selected = None;
                         self.p
@@ -117,11 +117,11 @@ impl Studio {
         ruler.rect_filled(
             Rect::from_x_y_ranges(a..=b, r.y_range()),
             0,
-            C::from_rgb(23, 61, 73),
+            SELECTED,
         );
         ruler.line_segment(
             [pos2(a, r.top()), pos2(b, r.top())],
-            Stroke::new(2_f32, MINT),
+            Stroke::new(2_f32, LAVENDER),
         );
         for i in ticks.clone() {
             let sec = i as f64 * step;
@@ -172,7 +172,7 @@ impl Studio {
         bg.rect_filled(
             Rect::from_x_y_ranges(a..=b, lanes.y_range()),
             0,
-            MINT.gamma_multiply(0.035),
+            ACCENT.gamma_multiply(0.035),
         );
         if self.p.tracks.is_empty() {
             let (area, _) = ui.allocate_exact_size(body.size(), Sense::hover());
@@ -236,15 +236,15 @@ impl Studio {
                         );
                         painter.rect_filled(header.shrink2(vec2(0., 9.)).with_max_x(header.left() + 3.), 2, color);
                         painter.text(
-                            header.min + vec2(12., 15.),
+                            header.min + vec2(12., 12.),
                             Align2::LEFT_TOP,
-                            format!("{:02}   {}", t + 1, self.p.tracks[t].name.chars().take(16).collect::<String>()),
+                            format!("{:02}   {}", t + 1, self.p.tracks[t].name.chars().take(22).collect::<String>()),
                             FontId::proportional(14.),
                             TEXT,
                         );
                         if ui
                             .interact(
-                                header.with_max_y(header.top() + 40.),
+                                header.with_max_y(header.top() + 34.),
                                 ui.id().with(("track", t)),
                                 Sense::click(),
                             )
@@ -262,13 +262,17 @@ impl Studio {
                                     &mut self.p.tracks[t].solo
                                 };
                                 let rect = Rect::from_min_size(
-                                    header.min + vec2(12. + j as f32 * 44., 47.),
-                                    vec2(38., 25.),
+                                    header.min + vec2(12. + j as f32 * 29., 38.),
+                                    vec2(25., 24.),
                                 );
                                 if ui.put(rect, Button::new(*s).selected(*toggle)).clicked() {
                                     *toggle = !*toggle
                                 }
                             }
+                            let rect = Rect::from_min_size(header.min + vec2(76., 40.), vec2(112., 21.));
+                            ui.spacing_mut().slider_width = 104.;
+                            ui.put(rect, Slider::new(&mut self.p.tracks[t].volume, -60.0..=12.).show_value(false))
+                                .on_hover_text("Track volume (dB)");
                         });
                         let lane = row.with_min_x(origin);
                         let painter = ui.painter_at(lane);
@@ -296,10 +300,10 @@ impl Studio {
                             let selected = self.selected == Some((t, i));
                             let a = &self.p.assets[c.asset];
                             let ink = if self.p.tracks[t].mute { DIM } else { color };
-                            painter.rect_filled(rect, 8, ink.gamma_multiply(0.19));
+                            painter.rect_filled(rect, 5, ink.gamma_multiply(0.19));
                             painter.rect_stroke(
                                 rect,
-                                8,
+                                5,
                                 Stroke::new(
                                     if selected { 2_f32 } else { 1_f32 },
                                     if selected { ACCENT } else { ink.gamma_multiply(0.55) },
@@ -350,6 +354,7 @@ impl Studio {
                             }
                             if r.double_clicked() {
                                 self.tab = Tab::Clip;
+                                self.editor_inspector = true;
                                 self.seek(self.p.tracks[t].clips[i].start)
                             }
                             if (r.dragged() || r.drag_stopped())
@@ -401,14 +406,14 @@ impl Studio {
         if !self.p.tracks.is_empty() {
             let px = x(self.cursor);
             let play = ui.painter_at(Rect::from_min_max(pos2(origin, r.top()), lanes.max));
-            play.vline(px, r.top()..=lanes.bottom(), Stroke::new(1.4_f32, TEXT));
+            play.vline(px, r.top()..=lanes.bottom(), Stroke::new(1.4_f32, LAVENDER));
             play.add(Shape::convex_polygon(
                 vec![
                     pos2(px - 5., r.top()),
                     pos2(px + 5., r.top()),
                     pos2(px, r.top() + 9.),
                 ],
-                TEXT,
+                LAVENDER,
                 Stroke::NONE,
             ));
         }

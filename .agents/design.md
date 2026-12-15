@@ -1,17 +1,21 @@
 # Product and UI design
 
-## Composition first
+## Direction
 
-Compose is the default workspace: a centered natural-language composer, starter cards when empty, a bounded conversational transcript after submission, and an accessible follow-up composer. Do not turn it into a conventional DAW or expose unnecessary engineering controls. Put advanced generation settings behind Settings. Songs remains a separate searchable library with favorites, song details and playback. Editor remains a secondary workspace with timeline, mixer, piano roll, recording and export.
+Use the approved Home, Chat and Editor references as the visual foundation: dark minimalist desktop music creation, not a therapy product. Home is the landing dashboard, Chat is the primary AI creation workflow, Songs is the library and Editor is the audio workstation. Keep every control tied to real functionality.
 
-## Visual consistency
+## Shared theme
 
-Reuse shared colors and style helpers in `src/studio/panels.rs`: dark navigation and floor surfaces, subdued borders and secondary text, and cyan accent. Match current Compose styling in Songs, Editor, dialogs and settings. Avoid gratuitous redesign, extra controls, duplicated panels and visual clutter. Follow user-supplied visual references when available; preserve working controls and accessibility.
+`src/studio/theme.rs` defines the charcoal/violet palette, font sizes, spacing and widget defaults. Background #0D0D11; navigation #121418; surface #191A20; elevated #23242A; border #303138; accent #8959DF; primary text #F2F2F5; secondary text #A1A1AC. Selected navigation uses a restrained purple fill. Use native egui and the lightweight outlined vector icons in `src/studio/icons.rs`. Avoid gradients, unnecessary decorative animation, inconsistent colors and unrelated dependencies. Track colors distinguish audio lanes; reserve green and coral for meaningful success and error states.
 
-## Layout and feedback
+## Navigation and interaction
 
-Measure available width before placing content; constrain long text and wrap it rather than allowing horizontal overflow. Keep user messages right aligned and Musithera responses left aligned. Support minimum window sizes, long prompts, empty states, and scrolling without hiding important controls. Keep the composer compact during generation and keep cancellation visible.
+One sidebar across workspaces: Home, Chat, Songs and Editor, followed by expandable project folders with nested chats. Open any saved chat directly. Settings and save status remain at the bottom. Home activity comes from real project, song and chat metadata; do not invent timestamps or placeholder results. Maintain accessible labels/tooltips and responsive spacing.
 
-Show a Musithera response with a spinner, elapsed time and actual progress stages during generation. Use engine events as the source of truth. Clearly distinguish active work, cancellation, failure and successful completion. Preserve a failed prompt for editing or retry; never present a failed stage as a success. Avoid artificial percentages or timing claims.
+Chat uses right-aligned user bubbles, left-aligned assistant feedback, avatars and timestamps when recorded. Constrain long prompts and keep the composer anchored at the bottom. Use actual progress events and support cancellation, errors, retry and saved results. The overview panel displays project/session information, generation controls and playback; hide it on narrow windows. No mood tracking or clinical functionality is implied by the references.
 
-Use shared monitor volume across Compose and Editor, persist it as an application preference, and leave project mixing and exports unchanged. Test transitions between workspaces, busy states, playback controls and missing or invalid preferences.
+Editor emphasizes the timeline, compact track headers with mute/solo/volume, recognizable waveforms, purple playhead and shared transport. Arrangement, piano roll, mixer, master and optional inspector expose existing features only. Do not invent stems, MIDI clips, collaboration or unsupported controls. Preserve editing semantics, project compatibility and local generation. Keep shared monitor volume independent from the mix and exports.
+
+## Verification
+
+Check Home, all navigation routes, cross-project chat links, long names/prompts, narrow windows, empty and populated projects, generation and cancellation, playback, editing, and save/restore. A source review is not a visual or runtime test.

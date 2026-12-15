@@ -3,10 +3,62 @@ use anyhow::{Context, Result, ensure};
 use std::{fs, io::Write, path::{Path, PathBuf}, time::{Instant, SystemTime, UNIX_EPOCH}};
 use tempfile::NamedTempFile;
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Entry {
     pub id: String,
     pub name: String,
+    pub modified: u64,
+    pub chats: Vec<(usize, String, u64)>,
+    pub songs: Vec<(usize, String, u64)>,
+}
+
+impl Entry {
+    pub(super) fn from_project(id: String, project: &Project, modified: u64) -> Self {
+        let mut completion = std::collections::HashMap::new();
+        for chat in project.conversations.iter() {
+            for turn in &chat.turns {
+                for &take in &turn.takes {
+                    completion.entry(take).and_modify(|stamp: &mut u64| *stamp = (*stamp).max(turn.finished_at)).or_insert(turn.finished_at);
+                }
+            }
+        }
+        Self {
+            id, name: project.name.clone(), modified,
+            chats: project.conversations.iter().enumerate().map(|(i, chat)|
+                (i, chat.name.clone(), chat.turns.last().map_or(0, |turn| turn.submitted_at))).collect(),
+            songs: project.assets.iter().enumerate().filter(|(_, asset)| asset.recipe.is_some())
+                .map(|(i, asset)| (i, asset.name.clone(), completion.get(&i).copied().unwrap_or(0))).collect(),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct CatalogChat {
+    name: String,
+    #[serde(default)]
+    turns: Vec<CatalogTurn>,
+}
+#[derive(serde::Deserialize)]
+struct CatalogTurn {
+    #[serde(default)]
+    submitted_at: u64,
+    #[serde(default)]
+    finished_at: u64,
+    #[serde(default)]
+    takes: Vec<usize>,
+}
+#[derive(serde::Deserialize)]
+struct CatalogAsset {
+    name: String,
+    recipe: Option<serde::de::IgnoredAny>,
+}
+#[derive(serde::Deserialize)]
+struct Catalog {
+    name: String,
+    #[serde(default)]
+    conversations: Vec<CatalogChat>,
+    #[serde(default)]
+    assets: Vec<CatalogAsset>,
 }
 
 fn root() -> PathBuf { engine::home().join("Projects") }
@@ -32,8 +84,42 @@ pub(super) fn entries() -> Vec<Entry> {
     let mut entries: Vec<_> = fs::read_dir(root()).into_iter().flatten().flatten().filter_map(|item| {
         let id = item.file_name().into_string().ok()?;
         if !valid_id(&id) || !item.path().join("Project.muse").is_file() { return None; }
-        let name = fs::read_to_string(item.path().join("name.txt")).unwrap_or_else(|_| "Untitled session".into());
-        Some(Entry { id, name })
+        let path = item.path().join("Project.muse");
+        let meta = fs::metadata(&path).ok()?;
+        if meta.len() > 16 * 1024 * 1024 { return None; }
+        let modified = meta.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        let cache = item.path().join("catalog.json");
+        if let Ok(cache_meta) = fs::metadata(&cache)
+            && cache_meta.len() <= 16 * 1024 * 1024
+            && cache_meta.modified().ok().zip(meta.modified().ok()).is_some_and(|(c, p)| c >= p)
+            && let Ok(file) = fs::File::open(&cache)
+            && let Ok(entry) = serde_json::from_reader::<_, Entry>(std::io::BufReader::new(file))
+            && entry.id == id && entry.modified == modified
+        { return Some(entry); }
+        // Older projects are indexed from JSON metadata only, without decoding audio.
+        let catalog = fs::File::open(&path).ok().and_then(|file|
+            serde_json::from_reader::<_, Catalog>(std::io::BufReader::new(file)).ok());
+        let Some(catalog) = catalog else {
+            let name = fs::read_to_string(item.path().join("name.txt")).unwrap_or_else(|_| "Unreadable project".into());
+            return Some(Entry { id, name, modified, chats: vec![], songs: vec![] });
+        };
+        let mut completion = std::collections::HashMap::new();
+        for chat in &catalog.conversations {
+            for turn in &chat.turns {
+                for &take in &turn.takes {
+                    completion.entry(take).and_modify(|stamp: &mut u64| *stamp = (*stamp).max(turn.finished_at)).or_insert(turn.finished_at);
+                }
+            }
+        }
+        let entry = Entry {
+            id, name: catalog.name, modified,
+            chats: catalog.conversations.into_iter().enumerate().map(|(i, chat)|
+                (i, chat.name, chat.turns.last().map_or(0, |t| t.submitted_at))).collect(),
+            songs: catalog.assets.into_iter().enumerate().filter(|(_, a)| a.recipe.is_some())
+                .map(|(i, a)| (i, a.name, completion.get(&i).copied().unwrap_or(0))).collect(),
+        };
+        if let Ok(json) = serde_json::to_string(&entry) { let _ = write_text(&cache, &json); }
+        Some(entry)
     }).collect();
     entries.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
     entries
@@ -53,6 +139,13 @@ pub(super) fn save(id: &str, project: &Project) -> Result<()> {
     fs::create_dir_all(&dir)?;
     project.save(&dir.join("Project.muse"))?;
     write_text(&dir.join("name.txt"), &project.name)?;
+    // A derived catalog may be regenerated; failure must not invalidate a saved project.
+    if let Ok(meta) = fs::metadata(dir.join("Project.muse")) {
+        let modified = meta.modified().ok().and_then(|time| time.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        if let Ok(json) = serde_json::to_string(&Entry::from_project(id.to_owned(), project, modified)) {
+            let _ = write_text(&dir.join("catalog.json"), &json);
+        }
+    }
     activate(id)?;
     engine::record_timing("Project autosave", started.elapsed());
     Ok(())
@@ -70,4 +163,32 @@ pub(super) fn archive(id: &str) -> Result<()> {
     fs::create_dir_all(&target)?;
     fs::rename(dir(id)?, target.join(format!("{id}-{}", new_id())))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::{Asset, ChatTurn, Conversation, Recipe};
+
+    #[test]
+    fn catalog_preserves_real_take_indices_and_timestamps() -> Result<()> {
+        let mut project = Project::default();
+        project.assets.push(Asset::from_frames("Imported".into(), vec![[0.1; 2]; 64], None)?);
+        project.assets.push(Asset::from_frames("Song".into(), vec![[0.2; 2]; 64], Some(Recipe::default()))?);
+        project.conversations.push(Conversation {
+            name: "My chat".into(),
+            turns: vec![ChatTurn {
+                request: "Create music".into(), submitted_at: 100, finished_at: 200,
+                takes: vec![1], ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let entry = Entry::from_project("test".into(), &project, 300);
+        assert_eq!(entry.chats, vec![(0, "My chat".into(), 100)]);
+        assert_eq!(entry.songs, vec![(1, "Song".into(), 200)]);
+        let restored: Entry = serde_json::from_str(&serde_json::to_string(&entry)?)?;
+        assert_eq!(restored.chats, entry.chats);
+        assert_eq!(restored.songs, entry.songs);
+        Ok(())
+    }
 }

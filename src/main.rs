@@ -15,7 +15,7 @@ fn icon() -> eframe::egui::IconData {
             let height = [8, 17, 25, 11, 19, 7][(x * 6 / 64) as usize];
             let bar = (x % 11 - 4).abs() <= 2 && (y - 32).abs() < height;
             rgba.extend_from_slice(if bar {
-                &[29, 156, 178, 255]
+                &[137, 89, 223, 255]
             } else {
                 &[10, 10, 13, 255]
             });

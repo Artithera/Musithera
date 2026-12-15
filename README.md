@@ -6,7 +6,7 @@ Musithera is a native Windows AI music creation application written in Rust. Des
 
 | Workspace | Purpose |
 | --- | --- |
-| **Compose** | Natural language song creation, local musical planning, reference audio, generation progress and follow-up prompts. |
+| **Chat** | Natural language song creation, local musical planning, reference audio, generation progress and follow-up prompts. |
 | **Songs** | Browse generated tracks, search, favorite, preview, inspect, download, reuse or refine songs. |
 | **Editor** | Record, import, arrange, trim, mix, process and export audio; sketch notes using the piano roll. |
 
@@ -59,13 +59,17 @@ Engine discovery checks `MUSITHERA_ACE`, then the saved path in `%LOCALAPPDATA%\
 
 ## Performance
 
-Compose artwork is prepared in the background and cached locally. A persistent Python worker imports the ACE Step runtime ahead of generation when the engine is configured. The worker reuses loaded models when memory permits, releases them under memory pressure and after three minutes of inactivity, and restarts on cancellation or runtime errors. The planning precision and audio generation settings are unchanged.
+Song artwork is prepared in the background and cached locally. A persistent Python worker imports the ACE Step runtime ahead of generation when the engine is configured. The worker reuses loaded models when memory permits, releases them under memory pressure and after three minutes of inactivity, and restarts on cancellation or runtime errors. The planning precision and audio generation settings are unchanged.
 
 Timings are recorded in `%LOCALAPPDATA%\Musithera\performance.log` for runtime imports, planning, model loading, take rendering, audio import, startup artwork and project storage. Actual performance depends on hardware, memory, model initialization and generation settings.
 
+## Interface
+
+Musithera uses one charcoal and violet design system across Home, Chat, Songs, Editor and Settings. Home opens by default with creation, library and editor shortcuts plus recent saved activity. The shared sidebar contains expandable projects and their saved chats. Select a chat directly to open its project. Chat has a bottom composer, inline take cards, actual generation progress and a collapsible overview/player on wide windows. The Editor offers arrangement, piano roll, mixer and master views with an optional inspector. All editing remains local.
+
 ## Creating music
 
-1. Open **Compose**, describe the music you want, and press the send button or Ctrl+Enter. Include genre, mood, instruments, vocals, structure, tempo and intended duration where useful.
+1. Open **Chat**, describe the music you want, and press the send button or Ctrl+Enter. Include genre, mood, instruments, vocals, structure, tempo and intended duration where useful.
 2. Follow the Musithera response in the conversation. It displays a spinner, elapsed time and reported stages such as planning, loading models, rendering takes and importing audio. Cancel when needed. Errors appear in the conversation, and failed prompts remain available to edit or retry.
 3. Preview generated audio, open **Songs** to browse your library, or choose **Refine** to continue a song's musical direction. Use **New session** to clear the creation draft without deleting existing audio.
 4. Use **Settings → Manual** to control generation mode, instrumental/vocal settings, reference audio, duration, tempo, key, takes, seed, steps and shift directly.
@@ -87,7 +91,7 @@ Import or drop audio files, or use **Rec** to record the Windows default input. 
 
 ## Projects and recovery
 
-Projects and their Compose conversations are saved automatically under `%LOCALAPPDATA%\Musithera\Projects`. The last active project is restored on startup. Create or switch projects from the navigation, rename them with the project name field, and manage saved conversations in Sessions. Deleting a session leaves its audio in Songs; inactive projects can be moved to the local Trash. Use **Save as** to export a portable `.muse` project and keep its adjacent `.media` directory with it. The project stores arrangement, media references, mixer state, generation settings and the piano roll sketch. Media is stored as float WAV with content hashes. Move both together to keep a portable project without needing the original imported files.
+Projects and their Chat conversations are saved automatically under `%LOCALAPPDATA%\Musithera\Projects`. The last active project is restored on startup. Create or switch projects from the navigation, rename them using their project menu, and manage saved conversations within expandable project folders. Deleting a session leaves its audio in Songs; inactive projects can be moved to the local Trash. Use **Save as** to export a portable `.muse` project and keep its adjacent `.media` directory with it. The project stores arrangement, media references, mixer state, generation settings and the piano roll sketch. Media is stored as float WAV with content hashes. Move both together to keep a portable project without needing the original imported files.
 
 Autosave runs in the background after a short idle period and completes before closing or switching projects. Existing media files are reused rather than rewritten. Legacy recovery snapshots remain importable through **Project → Recover last session**. Interrupted requests are marked as interrupted on restore. Save portable copies for separate backups. Media and undo history can consume significant disk space and memory.
 
@@ -95,7 +99,7 @@ Autosave runs in the background after a short idle period and completes before c
 
 | Keys | Action |
 | --- | --- |
-| Ctrl+Enter | Submit a Compose prompt |
+| Ctrl+Enter | Submit a Chat prompt |
 | Space | Play, pause or stop a preview |
 | Home | Return to the start in Editor |
 | S | Split selected clip |
@@ -130,7 +134,7 @@ Rust owns the native UI, shared state, project storage, audio rendering and play
 src/
   main.rs              Native app entry point
   studio.rs            Shared application state and background jobs
-  studio/              Compose, Songs, Editor UI, timeline and preferences
+  studio/              Home, Chat, Songs, Editor UI, timeline and preferences
   project.rs           Project storage, assets and validation
   audio.rs             Audio rendering and playback
   notes.rs             Piano roll synthesis and MIDI export

@@ -19,6 +19,9 @@ use std::{
 
 mod artwork;
 mod create;
+mod home;
+mod icons;
+mod theme;
 mod panels;
 mod preferences;
 mod storage;
@@ -35,10 +38,13 @@ enum Output {
     Added(Vec<Asset>, f64, bool),
     Library(Vec<Asset>, bool),
     Saved(PathBuf, u64),
-    Opened(Box<Project>, Option<PathBuf>, String),
+    Opened(Box<Project>, Option<PathBuf>, String, Option<Destination>),
     Archived,
     Done(String),
 }
+#[derive(Clone, Copy)]
+enum Destination { Home, Chat(Option<usize>), Song(usize), Editor }
+
 enum Event {
     Progress(String),
     Finished(Result<Output>),
@@ -68,6 +74,9 @@ struct Grip {
 }
 pub struct Studio {
     editor: bool,
+    home: bool,
+    editor_inspector: bool,
+    master_view: bool,
     create: create::CreateView,
     p: Project,
     path: Option<PathBuf>,
@@ -126,6 +135,9 @@ impl Studio {
         let root = engine::locate();
         let mut s = Self {
             editor: false,
+            home: true,
+            editor_inspector: false,
+            master_view: false,
             create: Default::default(),
             p: Project::default(),
             path: None,
@@ -159,7 +171,7 @@ impl Studio {
             ready: engine::installed(&root),
             root,
             cpu: false,
-            mixer: true,
+            mixer: false,
             roll: false,
             octave: 4,
             velocity: 96,
@@ -175,11 +187,12 @@ impl Studio {
                 s.load(file, false)
             } else {
                 s.editor = true;
+                s.home = false;
                 s.import(vec![file])
             }
         } else if let Some(id) = storage::last() {
             s.spawn("Restoring project", false, true, move |_, _| {
-                Ok(Output::Opened(Box::new(storage::load(&id)?), None, id))
+                Ok(Output::Opened(Box::new(storage::load(&id)?), None, id, None))
             });
         } else if recovery_file().is_file() {
             s.load(recovery_file(), true);
@@ -451,13 +464,16 @@ impl Studio {
             let p = Project::load(&file)?;
             let id = storage::new_id();
             storage::save(&id, &p)?;
-            Ok(Output::Opened(Box::new(p), (!recover).then_some(file), id))
+            Ok(Output::Opened(Box::new(p), (!recover).then_some(file), id, Some(Destination::Chat(None))))
         });
     }
-    fn open_saved(&mut self, id: String) {
-        if id == self.managed_id { return; }
+    fn open_saved_at(&mut self, id: String, target: Destination) {
+        if id == self.managed_id {
+            self.navigate(target);
+            return;
+        }
         self.switch_project("Opening saved project", move || {
-            Ok(Output::Opened(Box::new(storage::load(&id)?), None, id))
+            Ok(Output::Opened(Box::new(storage::load(&id)?), None, id, Some(target)))
         });
     }
     fn new_project(&mut self) {
@@ -465,7 +481,7 @@ impl Studio {
             let p = Project::default();
             let id = storage::new_id();
             storage::save(&id, &p)?;
-            Ok(Output::Opened(Box::new(p), None, id))
+            Ok(Output::Opened(Box::new(p), None, id, Some(Destination::Home)))
         });
     }
     fn delete_saved(&mut self, id: String) {
@@ -601,7 +617,7 @@ impl Studio {
                 self.path = Some(file);
                 let _ = rev; // Portable export does not replace the managed autosave.
             }
-            Output::Opened(p, path, id) => {
+            Output::Opened(p, path, id, target) => {
                 self.create.reset();
                 self.playback = None;
                 self.preview = None;
@@ -620,6 +636,7 @@ impl Studio {
                 self.skip_history = true;
                 self.save_due = false;
                 self.info("Session ready");
+                if let Some(target) = target { self.navigate(target); }
             }
             Output::Archived => { self.projects = storage::entries(); self.info("Project moved to Trash"); }
             Output::Done(text) => self.info(text),
@@ -707,6 +724,7 @@ impl Studio {
                         let error = self.error.then(|| self.status.clone());
                         if let Some(turn) = self.p.current_turn_mut() {
                             turn.pending = false;
+                            turn.finished_at = unix_seconds();
                             turn.error = error.clone();
                         }
                         self.create.finish_feedback(error);
@@ -719,6 +737,7 @@ impl Studio {
                     if compose_generation {
                         if let Some(turn) = self.p.current_turn_mut() {
                             turn.pending = false;
+                            turn.finished_at = unix_seconds();
                             turn.error = Some(self.status.clone());
                         }
                         self.create.finish_feedback(Some(self.status.clone()));

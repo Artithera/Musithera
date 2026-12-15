@@ -89,7 +89,7 @@ impl Studio {
                         Align2::LEFT_CENTER,
                         format!("{}{}", name, k / 12 - 1),
                         FontId::monospace(10.),
-                        if k % 12 == 0 { MINT } else { DIM },
+                        if k % 12 == 0 { LAVENDER } else { DIM },
                     );
                 }
                 for step in 0..=256 {
@@ -131,7 +131,7 @@ impl Studio {
                                 vec2(x(n.end) - x(n.start) - 1., height - 1.),
                             ),
                             5,
-                            ACCENT.gamma_multiply(0.5 + n.velocity as f32 / 254.),
+                            LAVENDER.gamma_multiply(0.5 + n.velocity as f32 / 254.),
                         );
                     }
                 }
