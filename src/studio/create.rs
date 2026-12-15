@@ -1,9 +1,10 @@
 use super::{panels::*, *};
 use egui::{Color32 as C, Frame as Card, *};
 
-const SURFACE: C = C::from_rgb(26, 29, 39);
-const FLOOR: C = C::from_rgb(14, 16, 23);
-const BORDER: C = C::from_rgb(58, 63, 80);
+const SURFACE: C = C::from_rgb(24, 24, 27);
+const FLOOR: C = C::from_rgb(10, 10, 12);
+const BORDER: C = C::from_rgb(43, 43, 47);
+const ACCENT: C = C::from_rgb(233, 89, 139);
 const STARTERS: [(&str, &str); 4] = [
     (
         "Cinematic",
@@ -32,12 +33,16 @@ pub(super) struct CreateView {
     art: Vec<TextureHandle>,
     focus: bool,
     details: Option<usize>,
+    playing: Option<usize>,
+    position: f64,
     settings: bool,
     scroll_top: bool,
 }
 impl CreateView {
     pub(super) fn clear_details(&mut self) {
         self.details = None;
+        self.playing = None;
+        self.position = 0.;
     }
     pub(super) fn reset(&mut self) {
         *self = Self {
@@ -62,26 +67,6 @@ fn short(s: &str, n: usize) -> String {
         s.to_owned()
     }
 }
-fn box_frame() -> Card {
-    Card::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1_f32, BORDER))
-        .corner_radius(19)
-        .inner_margin(18)
-}
-fn centered(ui: &mut Ui, max: f32, show: impl FnOnce(&mut Ui)) {
-    let width = ui.available_width().min(max);
-    let margin = (ui.available_width() - width) / 2.;
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.;
-        ui.add_space(margin);
-        ui.allocate_ui_with_layout(vec2(width, 0.), Layout::top_down(Align::Min), |ui| {
-            ui.spacing_mut().item_spacing = vec2(8., 10.);
-            ui.set_width(width);
-            show(ui);
-        });
-    });
-}
 fn pill(ui: &mut Ui, text: &str, active: bool) -> bool {
     ui.add(
         Button::new(
@@ -90,7 +75,7 @@ fn pill(ui: &mut Ui, text: &str, active: bool) -> bool {
                 .color(if active { TEXT } else { DIM }),
         )
         .fill(if active {
-            C::from_rgb(52, 58, 74)
+            C::from_rgb(49, 43, 49)
         } else {
             C::TRANSPARENT
         })
@@ -219,71 +204,78 @@ impl Studio {
     }
     pub(super) fn create_ui_main(&mut self, ctx: &Context) {
         if self.create.art.is_empty() {
-            self.create.art = artwork::textures(ctx)
+            self.create.art = artwork::textures(ctx);
         }
-        CentralPanel::default()
-            .frame(Card::new().fill(FLOOR))
+        TopBottomPanel::bottom("creation-player")
+            .frame(Card::new().fill(SURFACE).inner_margin(Margin::symmetric(14, 9)))
+            .show(ctx, |ui| self.player_ui(ui));
+        SidePanel::left("creation-composer")
+            .default_width(285.)
+            .width_range(255.0..=355.0)
+            .resizable(true)
+            .frame(Card::new().fill(SURFACE).inner_margin(14))
             .show(ctx, |ui| {
-                let mut scroll = ScrollArea::vertical()
-                    .id_salt("creation")
-                    .auto_shrink([false, false])
-                    .drag_to_scroll(false);
-                if std::mem::take(&mut self.create.scroll_top) {
-                    scroll = scroll.vertical_scroll_offset(0.)
-                }
-                scroll.show(ui, |ui| {
-                    let w = ui.available_width();
-                    let hero = Rect::from_min_size(ui.cursor().min, vec2(w, 415.));
-                    ui.painter().image(
-                        self.create.art[0].id(),
-                        hero,
-                        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                        C::WHITE,
-                    );
-                    ui.add_space(if ctx.screen_rect().height() < 770. {
-                        20.
-                    } else {
-                        42.
-                    });
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            RichText::new("What do you want to hear?")
-                                .size(34.)
-                                .strong()
-                                .color(TEXT),
-                        );
-                    });
-                    ui.add_space(17.);
-                    centered(ui, 814., |ui| {
-                        box_frame().show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            self.composer(ui)
-                        });
-                        if let Some(job) = &self.job
-                            && job.generating
-                        {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(RichText::new(&self.status).color(MINT));
-                                label(ui, &format!("{} s", job.started.elapsed().as_secs()));
-                            });
+                TopBottomPanel::bottom("creation-submit")
+                    .frame(Card::new().fill(SURFACE).inner_margin(Margin::symmetric(0, 8)))
+                    .show_inside(ui, |ui| self.generate_button(ui));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Create").size(19.).strong());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("Clear").clicked() {
+                            self.p.draft = Recipe::default();
+                            self.create.settings = false;
                         }
-                    });
-                    ui.add_space(27.);
-                    centered(ui, (w - 96.).min(1090.), |ui| {
-                        let count = self.p.assets.iter().filter(|a| a.recipe.is_some()).count();
-                        if count == 0 {
-                            self.starters(ui);
-                            ui.add_space(12.);
-                        }
-                        self.history_ui(ui, count);
-                        if count > 0 && self.create.query.is_empty() && !self.create.favorites {
-                            ui.add_space(12.);
-                            self.starters(ui);
-                        }
-                        ui.add_space(32.);
                     });
                 });
+                ui.separator();
+                let mut scroll = ScrollArea::vertical()
+                    .id_salt("composer-scroll").auto_shrink([false, false]);
+                if std::mem::take(&mut self.create.scroll_top) {
+                    scroll = scroll.vertical_scroll_offset(0.);
+                }
+                scroll.show(ui, |ui| self.composer(ui));
+            });
+        if let Some(i) = self.create.details.filter(|&i| self.p.assets.get(i).is_some_and(|a| a.recipe.is_some())) {
+            SidePanel::right("creation-details")
+                .default_width(244.)
+                .width_range(220.0..=310.0)
+                .resizable(true)
+                .frame(Card::new().fill(SURFACE).inner_margin(14))
+                .show(ctx, |ui| self.take_details(ui, i));
+        }
+        CentralPanel::default()
+            .frame(Card::new().fill(FLOOR).inner_margin(14))
+            .show(ctx, |ui| {
+                let count = self.p.assets.iter().filter(|a| a.recipe.is_some()).count();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Your music").size(21.).strong());
+                    label(ui, &format!("{count} tracks"));
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if pill(ui, "All songs", !self.create.favorites) {
+                        self.create.favorites = false;
+                    }
+                    if pill(ui, "Favorites", self.create.favorites) {
+                        self.create.favorites = true;
+                    }
+                    ui.add(TextEdit::singleline(&mut self.create.query)
+                        .desired_width(160.).hint_text("Search music…"));
+                });
+                ui.separator();
+                if let Some(job) = &self.job
+                    && job.generating
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        ui.colored_label(ACCENT, &self.status);
+                        label(ui, &format!("{} s", job.started.elapsed().as_secs()));
+                    });
+                }
+                let mut scroll = ScrollArea::vertical().id_salt("music-library").auto_shrink([false, false]);
+                if std::mem::take(&mut self.create.reveal) {
+                    scroll = scroll.vertical_scroll_offset(0.);
+                }
+                scroll.show(ui, |ui| self.history_ui(ui, count));
             });
         if self.create.engine {
             let mut open = true;
@@ -297,130 +289,124 @@ impl Studio {
             self.create.engine = open;
         }
     }
+    fn submit_creation(&mut self) {
+        if self.busy() {
+            return;
+        }
+        if !self.ready {
+            self.create.engine = true;
+        } else if self.p.draft.prompt.trim().is_empty() {
+            self.create.focus = true;
+            self.fail("Enter a description to generate audio");
+        } else {
+            self.generate();
+        }
+    }
+    fn generate_button(&mut self, ui: &mut Ui) {
+        if let Some(job) = &self.job
+            && job.generating
+        {
+            if ui.add_sized([ui.available_width(), 42.], Button::new("Cancel generation")).clicked() {
+                job.stop.store(true, Relaxed);
+            }
+            return;
+        }
+        let r = &self.p.draft;
+        let title = if !self.ready {
+            "Set up engine".to_owned()
+        } else {
+            match r.mode.as_str() {
+                "cover" => format!("Remix · {} take(s)", r.takes),
+                "repaint" => format!("Repaint · {} take(s)", r.takes),
+                _ => format!("Create {} {}", r.takes, if r.takes == 1 { "song" } else { "songs" }),
+            }
+        };
+        ui.add_enabled_ui(!self.busy(), |ui| {
+            if ui.add_sized([ui.available_width(), 43.],
+                Button::new(RichText::new(title).strong().color(C::WHITE))
+                    .fill(ACCENT).corner_radius(8)).clicked()
+            {
+                self.submit_creation();
+            }
+        });
+    }
     fn composer(&mut self, ui: &mut Ui) {
         let r = &mut self.p.draft;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for mode in ["text2music", "cover", "repaint"] {
                 if pill(ui, mode_name(mode), r.mode == mode) {
-                    r.mode = mode.into()
+                    r.mode = mode.into();
                 }
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if pill(ui, "Lyrics", !r.instrumental) {
-                    r.instrumental = false
-                }
-                if pill(ui, "Instrumental", r.instrumental) {
-                    r.instrumental = true
-                }
-            });
         });
-        ui.add_space(3.);
+        ui.add_space(6.);
+        label(ui, "STYLE OF MUSIC");
         let response = ui.add(
             TextEdit::multiline(&mut r.prompt)
                 .id_salt("main prompt")
-                .font(FontId::proportional(19.))
-                .desired_rows(3)
+                .desired_rows(5)
                 .desired_width(f32::INFINITY)
                 .hint_text(match r.mode.as_str() {
-                    "cover" => "Describe how you want to transform the track…",
-                    "repaint" => "Describe what should change in the selected passage…",
-                    _ => "Describe a sound, mood, or story…",
+                    "cover" => "Describe how to transform the song…",
+                    "repaint" => "Describe the change to the passage…",
+                    _ => "Genre, instruments, mood, energy…",
                 })
                 .char_limit(4000)
-                .frame(false)
-                .margin(6),
+                .margin(8),
         );
         if std::mem::take(&mut self.create.focus) {
-            response.request_focus()
+            response.request_focus();
         }
-        let submit =
-            response.has_focus() && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+        let submit = response.has_focus()
+            && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+        ui.horizontal_wrapped(|ui| {
+            for (title, prompt) in STARTERS {
+                if ui.small_button(title).on_hover_text(prompt).clicked() {
+                    if !r.prompt.trim().is_empty() {
+                        r.prompt.push_str(", ");
+                    }
+                    r.prompt.push_str(prompt);
+                }
+            }
+        });
+        ui.add_space(8.);
+        ui.checkbox(&mut r.instrumental, "Instrumental");
         if !r.instrumental {
-            ui.add(
-                TextEdit::multiline(&mut r.lyrics)
-                    .desired_width(f32::INFINITY)
-                    .desired_rows(4)
-                    .margin(10)
-                    .char_limit(12000)
-                    .hint_text(
-                        "Write or paste lyrics here. Use [Verse] and [Chorus] for sections.",
-                    ),
-            );
-        }
-        if self.create.settings {
-            settings(ui, r)
-        }
-        if r.input.is_some() {
-            self.source_ui(ui)
-        } else if r.mode != "text2music" {
-            ui.colored_label(DIM, "Choose a source below or drop an audio file here.");
+            label(ui, "LYRICS");
+            ui.add(TextEdit::multiline(&mut r.lyrics)
+                .desired_width(f32::INFINITY).desired_rows(6)
+                .margin(8).char_limit(12000)
+                .hint_text("[Verse]\nWrite or paste your lyrics…"));
+            label(ui, "VOCAL LANGUAGE");
+            ui.add(TextEdit::singleline(&mut r.language).desired_width(f32::INFINITY).char_limit(12));
         }
         ui.separator();
-        ui.horizontal(|ui| {
-            self.audio_picker(ui);
-            let r = &mut self.p.draft;
-            if r.mode == "text2music" {
-                ui.menu_button(format!("{} s", r.duration), |ui| {
-                    ui.add(Slider::new(&mut r.duration, 10..=240).suffix(" s"));
-                    ui.horizontal(|ui| {
-                        for d in [10, 30, 60, 120, 240] {
-                            if ui.button(format!("{d}s")).clicked() {
-                                r.duration = d;
-                                ui.close_menu()
-                            }
-                        }
-                    });
-                });
+        label(ui, "AUDIO INPUT");
+        if r.input.is_some() {
+            self.source_ui(ui);
+        } else if r.mode != "text2music" {
+            ui.colored_label(CORAL, "Choose a source audio file.");
+        }
+        self.audio_picker(ui);
+        let r = &mut self.p.draft;
+        ui.separator();
+        if r.mode == "text2music" {
+            label(ui, "DURATION");
+            ui.add(Slider::new(&mut r.duration, 10..=240).suffix(" s"));
+        }
+        ui.horizontal_wrapped(|ui| {
+            label(ui, "TAKES");
+            for n in 1..=4 {
+                ui.selectable_value(&mut r.takes, n, n.to_string());
             }
-            ui.toggle_value(&mut self.create.settings, "Settings");
-            if r.takes > 1 {
-                label(ui, &format!("{} takes", r.takes))
-            }
-            if !r.prompt.is_empty() || r.input.is_some() {
-                if ui
-                    .small_button("Clear")
-                    .on_hover_text("Clear this draft. Undo with Ctrl Z.")
-                    .clicked()
-                {
-                    *r = Recipe::default();
-                    self.create.settings = false;
-                }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.job.as_ref().is_some_and(|j| j.generating) {
-                    if ui
-                        .button(RichText::new("Cancel generation").color(CORAL))
-                        .clicked()
-                        && let Some(job) = &self.job
-                    {
-                        job.stop.store(true, Relaxed)
-                    }
-                } else {
-                    let title = if !self.ready {
-                        "Set up engine"
-                    } else {
-                        match self.p.draft.mode.as_str() {
-                            "cover" => "Generate remix",
-                            "repaint" => "Repaint range",
-                            _ => "Generate",
-                        }
-                    };
-                    let busy = self.busy();
-                    ui.add_enabled_ui(!busy, |ui| {
-                        if !busy && (primary(ui, title, vec2(145., 39.)) || submit) {
-                            if !self.ready {
-                                self.create.engine = true
-                            } else if self.p.draft.prompt.trim().is_empty() {
-                                self.create.focus = true;
-                                self.fail("Enter a description to generate audio")
-                            } else {
-                                self.generate()
-                            }
-                        }
-                    });
-                }
-            });
         });
+        ui.toggle_value(&mut self.create.settings, "Advanced settings");
+        if self.create.settings {
+            settings(ui, r);
+        }
+        if submit {
+            self.submit_creation();
+        }
     }
     fn audio_picker(&mut self, ui: &mut Ui) {
         let title = if self.p.draft.input.is_some() {
@@ -490,7 +476,7 @@ impl Studio {
             .corner_radius(10)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     label(
                         ui,
                         if reference {
@@ -499,7 +485,7 @@ impl Studio {
                             "Source"
                         },
                     );
-                    ui.label(short(&name, 42));
+                    ui.label(short(&name, 25));
                     label(ui, &format!("{:.1} s", c.len));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.small_button("Remove").clicked() {
@@ -532,7 +518,7 @@ impl Studio {
                     );
                 } else {
                     let r = &mut self.p.draft;
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.add(
                             Slider::new(&mut r.strength, 0.0..=1.).text(if r.mode == "cover" {
                                 "Similarity"
@@ -564,62 +550,21 @@ impl Studio {
             });
     }
     fn history_ui(&mut self, ui: &mut Ui, count: usize) {
-        let title = ui
-            .horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Generation history").size(20.).strong());
-                label(ui, &count.to_string());
-                if count > 0 {
-                    ui.add_space(9.);
-                    if pill(ui, "All", !self.create.favorites) {
-                        self.create.favorites = false
-                    }
-                    if pill(ui, "Favorites", self.create.favorites) {
-                        self.create.favorites = true
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add(
-                            TextEdit::singleline(&mut self.create.query)
-                                .desired_width(210.)
-                                .margin(7)
-                                .hint_text("Search prompts and seeds"),
-                        );
-                    });
-                }
-            })
-            .response;
-        if std::mem::take(&mut self.create.reveal) {
-            title.scroll_to_me(Some(Align::Center))
-        }
         if count == 0 {
-            Card::new()
-                .fill(SURFACE)
-                .corner_radius(12)
-                .inner_margin(16)
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.colored_label(
-                            DIM,
-                            "Your takes will appear here. Save the session to keep its history.",
-                        );
-                        if recovery_file().is_file() {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add_enabled(!self.busy(), Button::new("Recover last session"))
-                                    .clicked()
-                                    && self.switch_ok()
-                                {
-                                    self.load(recovery_file(), true)
-                                }
-                            });
-                        }
-                    });
-                });
+            ui.add_space(18.);
+            ui.label(RichText::new("Your library is empty").size(18.).strong());
+            ui.colored_label(DIM, "Describe your first song in the Create panel. Generated takes will appear here.");
+            if recovery_file().is_file()
+                && ui.add_enabled(!self.busy(), Button::new("Recover last session")).clicked()
+                && self.switch_ok()
+            {
+                self.load(recovery_file(), true);
+            }
             return;
         }
         let query = self.create.query.trim().to_lowercase();
-        let mut found = false;
         let mut number = count;
+        let mut found = false;
         for i in (0..self.p.assets.len()).rev() {
             let a = &self.p.assets[i];
             let Some(r) = &a.recipe else { continue };
@@ -629,6 +574,7 @@ impl Studio {
                 continue;
             }
             if !query.is_empty()
+                && !a.name.to_lowercase().contains(&query)
                 && !r.prompt.to_lowercase().contains(&query)
                 && !r.seed.to_string().contains(&query)
                 && !mode_name(&r.mode).to_lowercase().contains(&query)
@@ -636,265 +582,255 @@ impl Studio {
                 continue;
             }
             found = true;
-            ui.push_id(("take", i), |ui| self.take_row(ui, i, n));
+            ui.push_id(("song", i), |ui| self.take_row(ui, i, n));
         }
         if !found {
-            ui.colored_label(DIM, "No matching takes in this session.");
+            ui.colored_label(DIM, "No matching songs.");
         }
+    }
+    fn cover_art(&self, ui: &mut Ui, i: usize, side: f32) -> Response {
+        let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+        let id = self.create.art[1 + i % 4].id();
+        // Crop the landscape texture to a square rather than stretching it.
+        ui.painter().image(id, rect, Rect::from_min_max(pos2(0.195, 0.), pos2(0.805, 1.)), C::WHITE);
+        response.on_hover_cursor(CursorIcon::PointingHand)
     }
     fn take_row(&mut self, ui: &mut Ui, i: usize, n: usize) {
         let a = &self.p.assets[i];
-        let playing = self
-            .preview
-            .as_ref()
-            .filter(|(_, _, _, id)| *id == a.id)
-            .map(|(b, ..)| b.position());
-        let dur = a.duration();
         let r = a.recipe.as_ref().unwrap();
-        let mode = if r.input.is_some() && r.mode == "text2music" {
-            "Reference"
-        } else {
-            mode_name(&r.mode)
-        };
-        let prompt = r.prompt.clone();
-        let meta = format!(
-            "Take {n:02}    /    {mode}    /    {} BPM    /    {:.1} s",
-            r.bpm, dur
-        );
+        let title = short(&a.name, 48);
+        let prompt = short(&r.prompt, 110);
+        let duration = time(a.duration());
+        let mode = mode_name(&r.mode);
         let selected = self.create.details == Some(i);
-        let border = if playing.is_some() {
-            MINT
-        } else if selected {
-            BORDER
-        } else {
-            LINE
-        };
+        let active = self.create.playing == Some(i);
+        let playing = active && self.preview.as_ref().is_some_and(|(_, _, _, id)| *id == a.id);
         Card::new()
-            .fill(SURFACE)
-            .stroke(Stroke::new(1_f32, border))
-            .inner_margin(13)
-            .corner_radius(14)
+            .fill(if selected { SURFACE } else { FLOOR })
+            .stroke(Stroke::new(1., if selected { BORDER } else { C::TRANSPARENT }))
+            .corner_radius(6)
+            .inner_margin(8)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    let (rect, response) = ui.allocate_exact_size(vec2(55., 55.), Sense::click());
-                    let art = 1 + (n - 1) % 4;
-                    egui::Image::new((self.create.art[art].id(), rect.size()))
-                        .corner_radius(10)
-                        .paint_at(ui, rect);
-                    ui.painter()
-                        .circle_filled(rect.center(), 16., C::from_black_alpha(170));
-                    ui.painter().text(
-                        rect.center(),
-                        Align2::CENTER_CENTER,
-                        if playing.is_some() { "■" } else { "▶" },
-                        FontId::proportional(16.),
-                        TEXT,
-                    );
-                    if response
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Preview take")
-                        .clicked()
-                    {
-                        if playing.is_some() {
-                            self.preview = None
-                        } else {
-                            self.audition(self.p.assets[i].clone())
-                        }
+                    let cover = self.cover_art(ui, i, 52.);
+                    ui.painter().circle_filled(cover.rect.center(), 13., C::from_black_alpha(150));
+                    ui.painter().text(cover.rect.center(), Align2::CENTER_CENTER,
+                        if playing { "Ⅱ" } else { "▶" }, FontId::proportional(14.), C::WHITE);
+                    if cover.clicked() {
+                        self.toggle_take(i);
                     }
-                    let text_width = ui.available_width().max(1.);
-                    let (rect, info) =
-                        ui.allocate_exact_size(vec2(text_width, 52.), Sense::click());
-                    let painter = ui.painter_at(rect);
-                    painter.text(
-                        rect.min + vec2(4., 4.),
-                        Align2::LEFT_TOP,
-                        short(&prompt, (text_width / 8.) as usize),
-                        FontId::proportional(15.),
-                        if info.hovered() { MINT } else { TEXT },
-                    );
-                    painter.text(
-                        rect.min + vec2(4., 30.),
-                        Align2::LEFT_TOP,
-                        meta,
-                        FontId::proportional(12.),
-                        DIM,
-                    );
-                    if info
-                        .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(&prompt)
-                        .clicked()
-                    {
-                        self.create.details = (!selected).then_some(i)
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    let width = (ui.available_width() - 390.).clamp(100., 360.);
-                    let (wave, seek) = ui.allocate_exact_size(vec2(width, 43.), Sense::click());
-                    if ui.is_rect_visible(wave) {
-                        let peaks = &self.p.assets[i].sound.peaks;
-                        let bars = ((width / 3.) as usize).min(peaks.len());
-                        let progress = (playing.unwrap_or(0.) / dur) as f32;
-                        for j in 0..bars {
-                            let start = j * peaks.len() / bars;
-                            let end = ((j + 1) * peaks.len() / bars).max(start + 1);
-                            let h = 1.
-                                + 18.
-                                    * peaks[start..end].iter().copied().fold(0., f32::max).min(1.);
-                            let color = if j as f32 / (bars as f32) < progress {
-                                MINT
-                            } else {
-                                DIM
-                            };
-                            let x = wave.left() + (j as f32 + 0.5) * width / bars as f32;
-                            ui.painter().vline(
-                                x,
-                                wave.center().y - h..=wave.center().y + h,
-                                Stroke::new(1.7_f32, color),
-                            );
-                        }
-                    }
-                    if seek.on_hover_cursor(CursorIcon::PointingHand).clicked()
-                        && let Some(pt) = ui.input(|inp| inp.pointer.interact_pos())
-                    {
-                        let start = ((pt.x - wave.left()) / width).clamp(0., 0.999) as f64 * dur;
-                        self.listen(self.p.assets[i].clone(), start)
-                    }
-                    ui.menu_button("More", |ui| {
-                        if ui.button("Reuse prompt and seed").clicked() {
-                            self.reuse(i, "Reuse");
-                            ui.close_menu()
-                        }
-                        if ui.button("Use as reference").clicked() {
-                            self.reuse(i, "Reference");
-                            ui.close_menu()
-                        }
-                        if ui.button("Repaint a passage").clicked() {
-                            self.reuse(i, "Repaint");
-                            ui.close_menu()
-                        }
-                        if ui
-                            .add_enabled(!self.busy(), Button::new("Save WAV…"))
-                            .clicked()
-                        {
-                            ui.close_menu();
-                            self.download(i)
-                        }
-                    });
-                    if ui
-                        .button(RichText::new("Add to editor").color(MINT))
-                        .clicked()
-                    {
-                        self.edit_take(i)
-                    }
-                    if ui.button("Remix").clicked() {
-                        self.reuse(i, "Remix")
-                    }
-                    if ui
-                        .button("Refine")
-                        .on_hover_text("Reuse this prompt and source with a new seed")
-                        .clicked()
-                    {
-                        self.reuse(i, "Refine")
-                    }
-                    let favorite = &mut self.p.assets[i].favorite;
-                    if ui
-                        .selectable_label(
-                            *favorite,
-                            RichText::new("★").size(18.).color(if *favorite {
-                                MINT
-                            } else {
-                                DIM
-                            }),
-                        )
-                        .on_hover_text("Favorite")
-                        .clicked()
-                    {
-                        *favorite = !*favorite
-                    }
-                });
-                if selected {
-                    let r = self.p.assets[i].recipe.as_ref().unwrap();
-                    ui.separator();
-                    ui.label(&prompt);
-                    label(
-                        ui,
-                        &format!(
-                            "Seed {}     /     {} steps     /     Shift {}     /     {}",
-                            r.seed,
-                            r.steps,
-                            r.shift,
-                            if r.instrumental {
-                                "Instrumental"
-                            } else {
-                                "Vocals"
+                    ui.vertical(|ui| {
+                        let width = ui.available_width().max(1.);
+                        ui.horizontal(|ui| {
+                            if ui.add_sized([ (width - 65.).max(1.), 20. ],
+                                Button::new(RichText::new(&title).strong().color(if active { ACCENT } else { TEXT }))
+                                    .frame(false)).clicked()
+                            {
+                                self.create.details = Some(i);
                             }
-                        ),
-                    );
-                    if !r.instrumental {
-                        ui.label(&r.lyrics);
-                    }
-                    if let Some(input) = &r.input
-                        && let Ok(c) = input.resolve(&self.p.assets)
-                    {
-                        label(ui, &format!("Source    {}", self.p.assets[c.asset].name));
-                    }
-                    if let Some(range) = r.marked {
-                        label(
-                            ui,
-                            &format!("Repainted    {:.2} to {:.2} seconds", range[0], range[1]),
-                        )
-                    }
-                    if let Some(parent) = &r.parent
-                        && let Some(a) = self.p.assets[..i].iter().rev().find(|a| a.id == *parent)
-                    {
-                        label(ui, &format!("From    {}", a.name));
-                    }
-                }
+                            label(ui, &duration[..5]);
+                        });
+                        ui.add(Label::new(RichText::new(&prompt).size(12.).color(DIM)).truncate());
+                        ui.horizontal_wrapped(|ui| {
+                            label(ui, &format!("#{n:02} · {mode}"));
+                            self.favorite_button(ui, i);
+                            if ui.small_button("Remix").clicked() {
+                                self.reuse(i, "Remix");
+                            }
+                            if ui.small_button("Refine").clicked() {
+                                self.reuse(i, "Refine");
+                            }
+                            ui.menu_button("More", |ui| self.take_menu(ui, i));
+                        });
+                    });
+                });
             });
     }
-    fn starters(&mut self, ui: &mut Ui) {
+    fn favorite_button(&mut self, ui: &mut Ui, i: usize) {
+        let favorite = &mut self.p.assets[i].favorite;
+        if ui.small_button(RichText::new(if *favorite { "★" } else { "☆" })
+            .color(if *favorite { ACCENT } else { DIM })).on_hover_text("Favorite").clicked()
+        {
+            *favorite = !*favorite;
+        }
+    }
+    fn take_menu(&mut self, ui: &mut Ui, i: usize) {
+        for (label, action) in [
+            ("Reuse prompt and seed", "Reuse"),
+            ("Use as style reference", "Reference"),
+            ("Remix song", "Remix"),
+            ("Repaint a passage", "Repaint"),
+        ] {
+            if ui.button(label).clicked() {
+                self.reuse(i, action);
+                ui.close_menu();
+            }
+        }
+        if ui.button("Add to editor").clicked() {
+            self.edit_take(i);
+            ui.close_menu();
+        }
+        if ui.add_enabled(!self.busy(), Button::new("Export WAV…")).clicked() {
+            self.download(i);
+            ui.close_menu();
+        }
+    }
+    fn take_details(&mut self, ui: &mut Ui, i: usize) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Explore sounds").size(19.).strong());
-            label(ui, "Select a style to add it to your prompt");
-        });
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 14.;
-            let width = (ui.available_width() - 42.) / 4.;
-            for (i, (title, prompt)) in STARTERS.iter().enumerate() {
-                let (rect, res) =
-                    ui.allocate_exact_size(vec2(width, (width * 0.55).min(148.)), Sense::click());
-                egui::Image::new((self.create.art[i + 1].id(), rect.size()))
-                    .corner_radius(14)
-                    .paint_at(ui, rect);
-                let ink = if res.hovered() { MINT } else { TEXT };
-                ui.painter().text(
-                    rect.left_bottom() + vec2(16., -15.),
-                    Align2::LEFT_BOTTOM,
-                    *title,
-                    FontId::proportional(18.),
-                    ink,
-                );
-                ui.painter().text(
-                    rect.right_bottom() - vec2(15., 14.),
-                    Align2::RIGHT_BOTTOM,
-                    "+",
-                    FontId::proportional(21.),
-                    ink,
-                );
-                if res
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(*prompt)
-                    .clicked()
-                {
-                    let r = &mut self.p.draft;
-                    if !r.prompt.trim().is_empty() {
-                        r.prompt.push_str(", ")
-                    }
-                    r.prompt.push_str(prompt);
-                    self.create.focus = true;
-                    self.create.scroll_top = true;
+            ui.label(RichText::new("Song details").size(16.).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button("×").on_hover_text("Close details").clicked() {
+                    self.create.details = None;
                 }
+            });
+        });
+        ui.separator();
+        ScrollArea::vertical().id_salt("song-details-scroll").auto_shrink([false, false]).show(ui, |ui| {
+            let side = ui.available_width().max(1.);
+            if self.cover_art(ui, i, side).clicked() {
+                self.toggle_take(i);
+            }
+            let a = &self.p.assets[i];
+            let title = a.name.clone();
+            let r = a.recipe.as_ref().unwrap().clone();
+            let duration = a.duration();
+            ui.label(RichText::new(title).size(19.).strong());
+            label(ui, &format!("ACE Step 1.5 · {} · {}", mode_name(&r.mode), time(duration)));
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Play / pause").clicked() {
+                    self.toggle_take(i);
+                }
+                self.favorite_button(ui, i);
+                ui.menu_button("More", |ui| self.take_menu(ui, i));
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Remix").clicked() { self.reuse(i, "Remix"); }
+                if ui.button("Refine").clicked() { self.reuse(i, "Refine"); }
+            });
+            if ui.add_sized([ui.available_width(), 34.],
+                Button::new(RichText::new("Open in editor").color(ACCENT))).clicked()
+            {
+                self.edit_take(i);
+            }
+            ui.separator();
+            label(ui, "STYLE OF MUSIC");
+            ui.label(&r.prompt);
+            ui.separator();
+            label(ui, "GENERATION SETTINGS");
+            ui.label(format!("{} BPM · {} steps", r.bpm, r.steps));
+            ui.label(format!("Seed {} · Shift {}", r.seed, r.shift));
+            if !r.key.is_empty() { ui.label(format!("Key: {}", r.key)); }
+            if !r.instrumental {
+                ui.separator();
+                label(ui, "LYRICS");
+                ui.label(&r.lyrics);
+            }
+            if let Some(input) = &r.input {
+                ui.separator();
+                label(ui, "SOURCE AUDIO");
+                if let Ok(c) = input.resolve(&self.p.assets) {
+                    ui.label(&self.p.assets[c.asset].name);
+                } else {
+                    ui.colored_label(CORAL, "Source unavailable");
+                }
+            }
+            if let Some(range) = r.marked {
+                ui.label(format!("Repainted {:.2}–{:.2} s", range[0], range[1]));
+            }
+        });
+    }
+    fn play_take(&mut self, i: usize, position: f64) {
+        let Some(a) = self.p.assets.get(i).filter(|a| a.recipe.is_some()).cloned() else { return };
+        let position = position.clamp(0., (a.duration() - 0.001).max(0.));
+        self.create.playing = Some(i);
+        self.create.position = position;
+        self.listen(a, position);
+    }
+    fn toggle_take(&mut self, i: usize) {
+        self.create.details = Some(i);
+        if self.create.playing == Some(i) {
+            if let Some((b, _, _, id)) = &self.preview
+                && *id == self.p.assets[i].id
+            {
+                self.create.position = b.position();
+                self.preview = None;
+                return;
+            }
+            self.play_take(i, self.create.position);
+        } else {
+            self.play_take(i, 0.);
+        }
+    }
+    pub(super) fn toggle_creation_player(&mut self) {
+        if let Some(i) = self.create.playing.or(self.create.details)
+            .filter(|&i| self.p.assets.get(i).is_some_and(|a| a.recipe.is_some()))
+        {
+            self.toggle_take(i);
+        } else if let Some(i) = self.p.assets.iter().rposition(|a| a.recipe.is_some()) {
+            self.toggle_take(i);
+        }
+    }
+    fn player_ui(&mut self, ui: &mut Ui) {
+        let Some(i) = self.create.playing.filter(|&i| self.p.assets.get(i).is_some_and(|a| a.recipe.is_some())) else {
+            ui.horizontal(|ui| {
+                ui.colored_label(DIM, "Nothing playing");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    label(ui, "Local playback");
+                });
+            });
+            return;
+        };
+        let a = &self.p.assets[i];
+        let title = short(&a.name, 30);
+        let duration = a.duration();
+        let live = self.preview.as_ref().filter(|(_, _, _, id)| *id == a.id);
+        let playing = live.is_some();
+        let position = live.map_or(self.create.position, |(b, ..)| b.position()).clamp(0., duration);
+        ui.horizontal(|ui| {
+            if self.cover_art(ui, i, 38.).clicked() {
+                self.create.details = Some(i);
+            }
+            ui.allocate_ui_with_layout(vec2(185., 35.), Layout::top_down(Align::Min), |ui| {
+                ui.add(Label::new(RichText::new(title).strong()).truncate());
+                label(ui, "ACE Step 1.5");
+            });
+            self.favorite_button(ui, i);
+            if ui.button("|◀").on_hover_text("Previous song").clicked()
+                && let Some(j) = ((i + 1)..self.p.assets.len()).find(|&j| self.p.assets[j].recipe.is_some())
+            {
+                self.play_take(j, 0.);
+            }
+            if ui.add_sized([40., 32.], Button::new(if playing { "Ⅱ" } else { "▶" }).fill(ACCENT)).clicked() {
+                self.toggle_take(i);
+            }
+            if ui.button("▶|").on_hover_text("Next song").clicked()
+                && let Some(j) = (0..i).rev().find(|&j| self.p.assets[j].recipe.is_some())
+            {
+                self.play_take(j, 0.);
+            }
+            label(ui, &time(position)[..5]);
+            let width = (ui.available_width() - 106.).max(35.);
+            let (rect, seek) = ui.allocate_exact_size(vec2(width, 24.), Sense::click());
+            let track = Rect::from_center_size(rect.center(), vec2(width, 4.));
+            ui.painter().rect_filled(track, 2., BORDER);
+            let progress = (position / duration).clamp(0., 1.) as f32;
+            let end = track.left() + width * progress;
+            ui.painter().rect_filled(Rect::from_min_max(track.min, pos2(end, track.bottom())), 2., ACCENT);
+            ui.painter().circle_filled(pos2(end, track.center().y), 5., ACCENT);
+            if seek.on_hover_cursor(CursorIcon::PointingHand).clicked()
+                && let Some(pt) = ui.input(|inp| inp.pointer.interact_pos())
+            {
+                let pos = ((pt.x - track.left()) / width).clamp(0., 0.999) as f64 * duration;
+                if playing {
+                    self.play_take(i, pos);
+                } else {
+                    self.create.position = pos;
+                }
+            }
+            label(ui, &time(duration)[..5]);
+            if ui.small_button("Details").clicked() {
+                self.create.details = Some(i);
             }
         });
     }
