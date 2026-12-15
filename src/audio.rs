@@ -227,10 +227,15 @@ struct State {
     end: usize,
     loop_at: Option<usize>,
 }
-#[derive(Default)]
 struct Clock {
     pos: AtomicUsize,
     peak: AtomicUsize,
+    volume: AtomicUsize,
+}
+impl Default for Clock {
+    fn default() -> Self {
+        Self { pos: AtomicUsize::new(0), peak: AtomicUsize::new(0), volume: AtomicUsize::new(100) }
+    }
 }
 struct Stream {
     state: State,
@@ -272,8 +277,9 @@ impl Iterator for Stream {
         let [l, r] = self.state.mixer.sample(self.pos);
         self.pos += 1;
         self.peak = self.peak.max(l.abs()).max(r.abs());
-        self.right = Some(r);
-        Some(l)
+        let gain = self.clock.volume.load(Relaxed) as f32 / 100.;
+        self.right = Some(r * gain);
+        Some(l * gain)
     }
 }
 impl Source for Stream {
@@ -347,6 +353,9 @@ impl Playback {
     }
     pub fn refresh(&self, p: &Project, seek: Option<f64>, repeat: bool) {
         let _ = self.updates.send(Self::state(p, seek, repeat));
+    }
+    pub fn set_volume(&self, percent: u32) {
+        self.clock.volume.store(percent.min(100) as usize, Relaxed);
     }
     pub fn position(&self) -> f64 {
         self.clock.pos.load(Relaxed) as f64 / RATE as f64
