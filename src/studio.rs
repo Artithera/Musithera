@@ -588,7 +588,10 @@ impl Studio {
         if let Some((b, end, ..)) = &self.preview {
             self.meter = b.peak().max(self.meter * 0.87);
             if b.position() >= *end - 0.00001 {
-                self.preview = None
+                self.preview = None;
+                if !self.editor {
+                    self.create.preview_finished();
+                }
             }
             ctx.request_repaint_after(Duration::from_millis(25));
         } else if let Some(b) = &self.playback {
