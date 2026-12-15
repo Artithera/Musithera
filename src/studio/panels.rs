@@ -7,8 +7,6 @@ pub(super) const FLOOR: C = C::from_rgb(23, 24, 32);
 pub(super) const SURFACE: C = C::from_rgb(39, 39, 46);
 pub(super) const BORDER: C = C::from_rgb(53, 54, 63);
 pub(super) const ACCENT: C = C::from_rgb(29, 156, 178);
-pub(super) const BG: C = FLOOR;
-pub(super) const PANEL: C = SURFACE;
 pub(super) const WELL: C = C::from_rgb(18, 19, 25);
 pub(super) const LINE: C = BORDER;
 pub(super) const MINT: C = ACCENT;
@@ -169,7 +167,7 @@ impl Studio {
             self.editor_header(ui);
             if self.mixer {
                 TopBottomPanel::bottom("mix").resizable(true)
-                    .height_range(136.0..=300.0).default_height(174.)
+                    .height_range(156.0..=300.0).default_height(190.)
                     .frame(BoxFrame::new().fill(WELL).corner_radius(10)
                         .outer_margin(Margin::symmetric(0, 5)).inner_margin(10))
                     .show_inside(ui, |ui| self.mixer_ui(ui));
@@ -444,7 +442,7 @@ impl Studio {
             if ui.button("Mark entire clip").clicked() {
                 self.p.region = [c.start, c.end()]
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (k, s) in [
                     (Key::S, "Split"),
                     (Key::D, "Duplicate"),
@@ -529,7 +527,7 @@ impl Studio {
                 self.p.recipe = r.clone();
                 self.tab = Tab::Create
             }
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.small_button("Preview").clicked() {
                     self.audition(self.p.assets[i].clone());
                 }
@@ -634,8 +632,9 @@ impl Studio {
         });
         ui.separator();
         ui.horizontal_top(|ui| {
-            ui.allocate_ui_with_layout(vec2(154., 108.), Layout::top_down(Align::Min), |ui| {
-                ui.label(RichText::new("Master").color(MINT).strong());
+            BoxFrame::new().fill(FLOOR).corner_radius(8).inner_margin(8).show(ui, |ui| {
+                ui.set_width(150.);
+                ui.label(RichText::new("Master").color(ACCENT).strong());
                 ui.spacing_mut().slider_width = 88.;
                 ui.add(Slider::new(&mut self.p.master, -60.0..=12.).suffix(" dB"));
                 let (rect, _) = ui.allocate_exact_size(vec2(144., 9.), Sense::hover());
@@ -667,10 +666,11 @@ impl Studio {
             ScrollArea::horizontal().id_salt("channels").show(ui, |ui| {
                 for (t, track) in self.p.tracks.iter_mut().enumerate() {
                     ui.push_id(t, |ui| {
-                        ui.allocate_ui_with_layout(
-                            vec2(157., 105.),
-                            Layout::top_down(Align::Min),
-                            |ui| {
+                        BoxFrame::new()
+                            .fill(if self.track == Some(t) { SURFACE } else { FLOOR })
+                            .corner_radius(8).inner_margin(8)
+                            .show(ui, |ui| {
+                                ui.set_width(157.);
                                 if ui
                                     .add_sized(
                                         [154., 21.],
@@ -696,10 +696,8 @@ impl Studio {
                                             .prefix("Pan "),
                                     );
                                 });
-                            },
-                        )
+                            });
                     });
-                    ui.separator();
                 }
                 if self.p.tracks.is_empty() {
                     label(ui, "Channels appear here as you add tracks.")
