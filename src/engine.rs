@@ -189,17 +189,15 @@ pub fn generate(
             let c = clip.context("Missing repaint source")?;
             a = splice(p, c, &a, range)?;
         }
-        a.name = format!(
-            "{}  ·  {}",
-            r.prompt
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .chars()
-                .take(32)
-                .collect::<String>(),
-            r.seed
-        );
+        let title = if r.title.trim().is_empty() { &r.prompt } else { &r.title };
+        let title: String = title.lines().next().unwrap_or_default().trim().chars().take(80).collect();
+        a.name = if r.title.trim().is_empty() {
+            format!("{title}  ·  {}", r.seed)
+        } else if count > 1 {
+            format!("{title} (v{})", i + 1)
+        } else {
+            title
+        };
         r.seed += 1;
         assets.push(a);
     }
