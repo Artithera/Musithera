@@ -292,8 +292,7 @@ pub fn generate(
         "repainting_start":range[0],"repainting_end":range[1],"repaint_strength":r.strength,
         "takes":r.takes,"cpu":cpu,"auto_plan":r.auto_plan,"user_query":r.request,"timesignature":r.timesignature,
         "source_metadata":source_recipe.map(|s| serde_json::json!({
-            "caption":s.style_caption(), "instrumental":s.instrumental,
-            "lyrics":s.lyrics, "language":s.language
+            "instrumental":s.instrumental, "lyrics":s.lyrics, "language":s.language
         }))
     });
     fs::write(dir.join("request.json"), serde_json::to_vec(&payload)?)?;

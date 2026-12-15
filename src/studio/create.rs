@@ -1383,7 +1383,8 @@ impl Studio {
                 ui.label(&r.request);
                 ui.separator();
             }
-            if let Some(caption) = r.style_caption().filter(|caption| r.request.trim() != *caption) {
+            if let Some(caption) = r.style_caption().filter(|caption| r.request.trim() != *caption
+                || r.rendered.as_ref().is_some_and(|s| s.caption_origin == "request_target")) {
                 label(ui, "STYLE OF MUSIC");
                 ui.add(Label::new(caption).wrap());
                 ui.separator();
@@ -1400,6 +1401,7 @@ impl Studio {
                 ui.label(format!("{} · {}", rendered.device.to_uppercase(), match rendered.caption_origin.as_str() {
                     "planned" => "AI caption",
                     "formatted" => "AI formatted caption",
+                    "request_target" => "Request-derived target",
                     "manual" => "Manual caption",
                     _ => "Unformatted input",
                 }));
@@ -1420,6 +1422,7 @@ impl Studio {
                 label(ui, "SOURCE AUDIO");
                 if let Ok(c) = input.resolve(&self.p.assets) {
                     ui.label(&self.p.assets[c.asset].name);
+                    label(ui, "Source recording · Acoustic style not analyzed");
                 } else {
                     ui.colored_label(CORAL, "Source unavailable");
                 }

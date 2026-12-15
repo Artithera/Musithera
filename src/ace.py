@@ -177,6 +177,55 @@ def ensure_planner(progress):
     return True
 
 
+def target_style(query):
+    """Remove only explicit source-operation boilerplate, never musical constraints."""
+    target = " ".join(query.split()).strip()
+    target = re.sub(
+        r"^(?:please\s+)?(?:remix|transform|convert|rework|reimagine)\s+"
+        r"(?:(?:the|this|my|that|original|entire|whole|full|source|attached)\s+)*"
+        r"(?:song|track|recording|audio|composition|piece)\s+(?:into|as|with)\s+",
+        "", target, flags=re.I)
+    if target != " ".join(query.split()).strip():
+        target = re.sub(r"^an?\s+", "", target, flags=re.I)
+    # Convert common preservation wording without removing the preservation itself.
+    target = re.sub(r"(?<=\.\s)Preserve\s+", "Preserved ", target, flags=re.I)
+    target = re.sub(r"\bwhile introducing\b", "with", target, flags=re.I)
+    if target:
+        target = target[0].upper() + target[1:]
+    else:
+        target = query.strip()
+    if not target or len(target) > 512:
+        raise ValueError("The complete remix or repaint direction must fit within 512 characters. Shorten the request without removing musical requirements.")
+    return target
+
+
+def style_tokens(text):
+    """Conservative lexical check, not a claim of semantic understanding.
+
+    Normalize only safe surface variations. Keep word order,
+    negations, quantities and preservation/change verbs. Unknown additions,
+    omissions and reordered requirements all trigger the request-derived fallback.
+    """
+    aliases = {"preserved": "preserve", "preserving": "preserve",
+               "retained": "retain", "retaining": "retain",
+               "melodies": "melody", "harmonies": "harmony",
+               "synthesizers": "synthesizer", "synths": "synthesizer", "synth": "synthesizer",
+               "rhythms": "rhythm", "drums": "drum", "vocals": "vocal"}
+    # Keep punctuation that can change negation, numeric values, or grouping.
+    words = re.findall(r"[^\W_]+(?:[#♯♭])?|[^\w\s]", text.casefold().strip().rstrip("."))
+    return tuple(aliases.get(word, word) for word in words)
+
+
+def faithful_target_caption(candidate, target):
+    candidate = str(candidate or "").strip()
+    if not candidate or len(candidate) > 512:
+        return False
+    # Reject added punctuation that may introduce ambiguity, multiple instructions,
+    # or an alternative target. The accepted wording must preserve the ordered
+    # content tokens rather than simply being different from the user request.
+    return bool(style_tokens(target)) and style_tokens(candidate) == style_tokens(target)
+
+
 def plan_song(request, user_query, source, progress):
     from acestep.inference import create_sample, format_sample
 
@@ -189,14 +238,23 @@ def plan_song(request, user_query, source, progress):
         request["bpm"] = tempo
     if mode != "text2music":
         choose_source_vocals(request, query, source)
-        # Do not inherit stale key/time signature from a previous transformation.
         request.update(keyscale=key, timesignature="")
-    if not ensure_planner(progress):
-        if mode == "text2music":
-            raise RuntimeError("Automatic creation requires the local ACE Step 0.6B LM checkpoint. Install it or use Manual settings.")
-        progress.set("Planner unavailable; using unformatted remix or repaint description")
-        request["caption"] = bounded_text(query, 512)
-        return "unformatted"
+        target = target_style(query)
+        request["caption"] = target
+    wants_lyrics = mode != "text2music" and not request["instrumental"] and bool(re.search(
+        r"\b(?:add|write|new|change|replace)\s+(?:(?:the|some|new)\s+)?lyrics\b", query, re.I))
+    try:
+        available = ensure_planner(progress)
+    except Exception:
+        if mode == "text2music" or wants_lyrics:
+            raise
+        progress.set("Planner initialization failed; preserving requested target style")
+        return "request_target"
+    if not available:
+        if mode == "text2music" or wants_lyrics:
+            raise RuntimeError("This request requires the local ACE Step 0.6B LM checkpoint. Install it or use Manual settings.")
+        progress.set("Planner unavailable; preserving requested target style")
+        return "request_target"
     try:
         if mode == "text2music":
             progress.set("Planning musical description, lyrics, tempo and duration")
@@ -220,53 +278,42 @@ def plan_song(request, user_query, source, progress):
             elif result.duration is not None and math.isfinite(result.duration):
                 request["duration"] = max(10, min(240, round(result.duration)))
             return "planned"
-        progress.set("Formatting target musical style for the source transformation")
-        # format_sample is a text/lyrics formatter, not source audio analysis.
-        context = f"Target musical direction: {query}. Describe the resulting sound, not the transformation instructions."
-        if source and source.get("caption"):
-            context += f" Prior source conditioning: {bounded_text(source['caption'], 512)}."
-        metadata = {}
+        progress.set("Formatting requested target style")
+        # format_sample takes a musical description, not a conversational
+        # instruction prompt. Do not pass prior source captions or lyrics:
+        # the source waveform already supplies audio conditioning.
+        metadata = {"duration": request["duration"]}
         if tempo is not None:
             metadata["bpm"] = tempo
         if key:
             metadata["keyscale"] = key
-        result = format_sample(planner, context, request["lyrics"], user_metadata=metadata or None)
-        if not result.success or not (result.caption or "").strip():
-            raise RuntimeError(result.error or result.status_message or "Style formatting returned no caption")
-        caption = bounded_text(result.caption, 512)
-        request["caption"] = caption
-        # Only accept new lyrics when the user asks for them; otherwise preserve
-        # known source conditioning. Never assume a text formatter heard the song.
-        if not request["instrumental"] and re.search(r"\b(?:add|write|new|change|replace)\s+(?:(?:the|some|new)\s+)?lyrics\b", query, re.I):
-            lyrics = bounded_text(result.lyrics, 4096)
-            if lyrics and lyrics.lower() != "[instrumental]":
-                request["lyrics"] = lyrics
-                request["vocal_language"] = result.language or request["vocal_language"]
-        if same_caption(caption, query) or same_caption(caption, context):
-            progress.set("Retrying musical caption interpretation")
-            alternative = create_sample(planner, context, instrumental=request["instrumental"])
-            if alternative.success and (alternative.caption or "").strip():
-                candidate = bounded_text(alternative.caption, 512)
-                if not same_caption(candidate, query) and not same_caption(candidate, context):
-                    request["caption"] = candidate
-                    return "formatted"
-            request["caption"] = bounded_text(query, 512)
-            progress.set("Planner returned unchanged description; no separate style recorded")
-            return "unformatted"
-        # Cover/repaint always retain source duration and auto tempo unless
-        # explicitly requested. Formatter estimates aren't source measurements.
-        return "formatted"
+        planner_lyrics = "[Instrumental]" if request["instrumental"] else ""
+        try:
+            result = format_sample(planner, target, planner_lyrics, user_metadata=metadata, temperature=0.2)
+        except Exception:
+            if wants_lyrics:
+                raise
+            progress.set("Planner formatting failed; preserving requested target style")
+            return "request_target"
+        candidate = str(getattr(result, "caption", "") or "").strip()
+        accepted = result.success and faithful_target_caption(candidate, target)
+        if not accepted:
+            progress.set("Planner changed or omitted requested style; retaining target direction")
+        # The request-derived target is always usable independently of the planner.
+        # Never replace it with a speculative description of the source.
+        request["caption"] = candidate if accepted else target
+        if wants_lyrics:
+            lyrics = bounded_text(getattr(result, "lyrics", ""), 4096) if accepted else ""
+            if not lyrics or lyrics.lower() == "[instrumental]":
+                raise RuntimeError("The planner did not return reliable requested lyrics. Use Manual settings to enter the lyrics explicitly.")
+            request["lyrics"] = lyrics
+            request["vocal_language"] = result.language or request["vocal_language"]
+        return "formatted" if accepted and candidate != target else "request_target"
     finally:
         total, available = memory()
         if total < 24 * GIB or available < 6 * GIB:
             progress.set("Releasing song planning model")
             release_planner()
-
-
-def same_caption(caption, query):
-    normalize = lambda text: " ".join(re.findall(r"\w+", text.casefold()))
-    left, right = normalize(caption), normalize(bounded_text(query, 512))
-    return bool(left and (left == right or (len(right) >= 30 and right in left)))
 
 
 def valid_bpm(value):

@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1] / 'src' / 'ace.py'
-FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'same_caption', 'valid_bpm', 'validate_conditioning'}
+FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', 'style_tokens', 'faithful_target_caption', 'valid_bpm', 'validate_conditioning'}
 
 
 class ConditioningTests(unittest.TestCase):
@@ -42,13 +42,13 @@ class ConditioningTests(unittest.TestCase):
 
     def test_cover_preserves_full_length_and_unknown_metadata(self):
         r = self.request()
-        self.assertEqual(self.plan(r), 'formatted')
+        self.assertEqual(self.plan(r), 'request_target')
         self.assertEqual(r['duration'], 300)
         self.assertIsNone(r['bpm'])
         self.assertEqual(r['keyscale'], '')
         self.assertFalse(r['instrumental'])
         self.assertEqual(r['lyrics'], '')
-        self.assertIn('glitch hop', r['caption'])
+        self.assertIn('richer bass', r['caption'].lower())
 
     def test_known_source_lyrics_preserved(self):
         r = self.request()
@@ -70,28 +70,70 @@ class ConditioningTests(unittest.TestCase):
         self.assertEqual((r['duration'], r['bpm'], r['keyscale']), (180, 140, 'D Major'))
         self.assertTrue(r['instrumental'])
 
-    def test_duplicate_caption_retry(self):
+    def test_target_direction_preserved(self):
         r = self.request()
-        query = r['caption']
-        self.inference.format_sample = lambda *a, **kw: self.result(caption=query)
-        self.assertEqual(self.plan(r), 'formatted')
-        self.assertNotEqual(r['caption'], query)
+        query = ("Remix the entire song into an atmospheric melodic glitch hop track. "
+                 "Preserve the recognizable melodies and musical progression while introducing richer bass and modern sound design.")
+        self.assertEqual(self.plan(r, query), 'request_target')
+        for phrase in ('atmospheric melodic glitch hop', 'preserved the recognizable melodies',
+                       'musical progression', 'richer bass', 'modern sound design'):
+            self.assertIn(phrase, r['caption'].lower())
+        self.assertEqual(r['duration'], 300)
 
-    def test_duplicate_caption_fallback_honest(self):
+    def test_source_caption_and_lyrics_never_enter_formatter(self):
         r = self.request()
-        query = r['caption']
-        self.inference.format_sample = lambda *a, **kw: self.result(caption=query)
-        self.inference.create_sample = lambda *a, **kw: self.result(caption=query)
-        self.assertEqual(self.plan(r), 'unformatted')
-        self.assertEqual(r['caption'], query)
+        seen = []
+        def formatter(_, caption, lyrics, **kwargs):
+            seen.append((caption, lyrics, kwargs))
+            return self.result(caption='Country acoustic folk with banjo')
+        self.inference.format_sample = formatter
+        self.plan(r, 'Remix the entire song into dark techno with deep bass',
+                  dict(caption='Acoustic folk', instrumental=False, lyrics='Country words', language='en'))
+        self.assertEqual(seen[0][0], 'Dark techno with deep bass')
+        self.assertEqual(seen[0][1], '')
+        self.assertEqual(r['caption'], 'Dark techno with deep bass')
+        self.assertEqual(r['lyrics'], 'Country words')
+
+    def test_contradiction_or_omission_rejected(self):
+        target = 'Dark techno with deep bass and no vocals'
+        for bad in ['Dark techno with vocals and deep bass', 'Dark techno',
+                    'Dark techno with deep bass and no vocals, acoustic country',
+                    'No dark techno with deep bass and vocals',
+                    'Dark techno with deep bass and no, vocals']:
+            with self.subTest(bad=bad):
+                self.assertFalse(self.ns['faithful_target_caption'](bad, target))
+        self.assertTrue(self.ns['faithful_target_caption']('Dark techno with deep bass and no vocals.', target))
+
+    def test_faithful_surface_reformat_accepted(self):
+        r = self.request()
+        self.inference.format_sample = lambda *a, **kw: self.result(caption='Richer bass.')
+        self.assertEqual(self.plan(r), 'formatted')
+        self.assertEqual(r['caption'], 'Richer bass.')
 
     def test_missing_planner_source_fallback(self):
         self.ns['ensure_planner'] = lambda _: False
         r = self.request()
-        self.assertEqual(self.plan(r), 'unformatted')
+        self.assertEqual(self.plan(r), 'request_target')
+        self.assertEqual(r['caption'], 'Richer bass')
         self.assertEqual(r['duration'], 300)
         with self.assertRaises(RuntimeError):
             self.plan(self.request('text2music', 30))
+
+    def test_planner_exception_retains_target(self):
+        def fail(*a, **kw):
+            raise RuntimeError("Planner crashed")
+        self.inference.format_sample = fail
+        r = self.request()
+        self.assertEqual(self.plan(r), 'request_target')
+        self.assertEqual(r['caption'], 'Richer bass')
+        self.ns['ensure_planner'] = fail
+        r = self.request()
+        self.assertEqual(self.plan(r), 'request_target')
+        self.assertEqual(r['caption'], 'Richer bass')
+
+    def test_long_target_not_silently_truncated(self):
+        with self.assertRaises(ValueError):
+            self.plan(self.request(), 'dark techno ' + 'deep bass ' * 60)
 
     def test_invalid_limits(self):
         for key, value in [('caption', 'x' * 513), ('lyrics', 'x' * 4097), ('duration', 601), ('bpm', 301)]:

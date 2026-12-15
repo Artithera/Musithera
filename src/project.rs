@@ -103,6 +103,9 @@ impl Recipe {
     }
     pub fn style_caption(&self) -> Option<&str> {
         let caption = self.prompt.trim();
+        if self.rendered.as_ref().is_some_and(|r| r.caption_origin == "request_target") {
+            return (!caption.is_empty()).then_some(caption);
+        }
         if self.rendered.as_ref().is_some_and(|r| r.caption_origin == "unformatted") { return None; }
         if caption.is_empty() || (!self.request.trim().is_empty() && caption == self.request.trim()
             && self.mode != "text2music") { None } else { Some(caption) }
@@ -647,7 +650,7 @@ impl Project {
                     && (10.0..=600.).contains(&rendered.target_duration)
                     && rendered.actual_duration.is_finite() && rendered.actual_duration > 0.
                     && rendered.actual_duration <= 1800.
-                    && matches!(rendered.caption_origin.as_str(), "planned" | "formatted" | "manual" | "unformatted"),
+                    && matches!(rendered.caption_origin.as_str(), "planned" | "formatted" | "manual" | "unformatted" | "request_target"),
                     "Invalid recorded generation metadata");
             }
         }
