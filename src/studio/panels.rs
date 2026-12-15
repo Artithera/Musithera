@@ -268,6 +268,7 @@ impl Studio {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         label(ui, "48 kHz    /    Stereo");
+                        if self.editor { self.volume_ui(ui); }
                         ui.add_space(14.);
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             ui.add(
