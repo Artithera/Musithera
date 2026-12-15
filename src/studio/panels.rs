@@ -678,25 +678,21 @@ impl Studio {
                         self.select(pair)
                     }
                 }
-                if !self
-                    .p
-                    .tracks
-                    .iter()
-                    .flat_map(|t| &t.clips)
-                    .any(|c| c.asset == i)
-                    && ui.small_button("Forget").clicked()
+                if ui
+                    .add_enabled(!self.busy() && self.p.can_forget(i), Button::new("Forget").small())
+                    .on_disabled_hover_text("Audio is in use by the timeline, a draft, a take, or an active task")
+                    .clicked()
                 {
                     remove = Some(i)
                 }
             });
         }
-        if let Some(i) = remove {
-            self.p.assets.remove(i);
-            for c in self.p.tracks.iter_mut().flat_map(|t| &mut t.clips) {
-                if c.asset > i {
-                    c.asset -= 1
-                }
-            }
+        if let Some(i) = remove
+            && self.p.forget(i)
+        {
+            self.preview = None;
+            self.create.clear_details();
+            self.info("Removed unused audio from the session");
         }
     }
     pub(super) fn engine_ui(&mut self, ui: &mut Ui) {
