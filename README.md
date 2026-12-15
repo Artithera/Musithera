@@ -1,5 +1,9 @@
 # Musithera
 
+<img width="1920" height="1009" alt="Musithera_SCCjikooEn" src="https://github.com/user-attachments/assets/15e69c9d-9970-455d-8a70-29f04a5711de" />
+
+https://github.com/user-attachments/assets/e16d2110-e30e-46d5-9d5a-09f461762d3d
+
 Musithera is a native Windows AI music creation application written in Rust. Describe a song, generate it locally, refine it through conversation, and edit or arrange the resulting audio in the integrated workstation. The application does not require an account, web server or API key.
 
 ## Workspaces
