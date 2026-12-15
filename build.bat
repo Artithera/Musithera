@@ -11,6 +11,7 @@ copy /y "%~f0" "%BUILD_COPY%" >nul || exit /b 1
 "%BUILD_COPY%" --build-worker "%BUILD_ROOT%." %*
 
 :worker
+if /i "%~nx0"=="build.bat" exit /b 2
 set "BUILD_COPY=%~f0"
 cd /d "%~2" || goto error
 shift
