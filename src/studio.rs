@@ -513,6 +513,10 @@ impl Studio {
         }
     }
     fn history(&mut self, redo: bool) {
+        if self.busy() || self.rec.is_some() {
+            self.fail("Finish the active task before undo or redo");
+            return;
+        }
         let (from, to) = if redo {
             (&mut self.redo, &mut self.undo)
         } else {
@@ -523,6 +527,8 @@ impl Studio {
             self.skip_history = true;
             self.selected = None;
             self.track = None;
+            self.preview = None;
+            self.create.clear_details();
             self.mark_changed()
         }
     }
