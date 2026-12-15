@@ -33,6 +33,12 @@ pub struct Recipe {
     pub strength: f32,
     pub shift: f32,
     pub bpm: u32,
+    #[serde(default)]
+    pub input: Option<Box<AudioInput>>,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub marked: Option<[f64; 2]>,
 }
 impl Default for Recipe {
     fn default() -> Self {
@@ -51,6 +57,9 @@ impl Default for Recipe {
             strength: 0.65,
             shift: 1.,
             bpm: 120,
+            input: None,
+            parent: None,
+            marked: None,
         }
     }
 }
@@ -64,6 +73,8 @@ pub struct Asset {
     pub name: String,
     pub id: String,
     pub recipe: Option<Recipe>,
+    #[serde(default)]
+    pub favorite: bool,
     #[serde(skip)]
     pub sound: Arc<Sound>,
 }
@@ -94,6 +105,7 @@ impl Asset {
             name,
             id: hash.finalize().to_hex().to_string(),
             recipe,
+            favorite: false,
             sound: Arc::new(Sound { data, peaks }),
         })
     }
@@ -167,7 +179,54 @@ pub struct Clip {
     pub fade_out: f64,
     pub reverse: bool,
 }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioInput {
+    pub id: String,
+    pub clip: Clip,
+}
+impl AudioInput {
+    pub fn resolve(&self, assets: &[Asset]) -> Result<Clip> {
+        let mut clip = self.clip.clone();
+        // Library indices can change when unused sources are removed.
+        clip.asset = assets
+            .iter()
+            .position(|a| a.id == self.id)
+            .context("Source unavailable. Attach audio again.")?;
+        clip.validate(&assets[clip.asset])?;
+        Ok(clip)
+    }
+}
 impl Clip {
+    pub fn whole(asset: usize, len: f64) -> Self {
+        Self {
+            asset,
+            start: 0.,
+            offset: 0.,
+            len,
+            rate: 1.,
+            pitch: 0.,
+            gain: 0.,
+            fade_in: 0.,
+            fade_out: 0.,
+            reverse: false,
+        }
+    }
+    fn validate(&self, asset: &Asset) -> Result<()> {
+        ensure!(
+            self.start >= 0.
+                && self.offset >= 0.
+                && self.len > 0.
+                && self.end() <= MAX_SECONDS + 1e-6
+                && self.offset + self.len * self.rate <= asset.duration() + 1e-6
+                && (0.25..=4.).contains(&self.rate)
+                && self.pitch.abs() <= 24.
+                && self.gain.abs() <= 60.
+                && self.fade_in >= 0.
+                && self.fade_out >= 0.,
+            "Invalid clip position or controls"
+        );
+        Ok(())
+    }
     pub fn end(&self) -> f64 {
         self.start + self.len
     }
@@ -232,6 +291,8 @@ pub struct Project {
     pub tracks: Vec<Track>,
     pub master: f32,
     pub recipe: Recipe,
+    #[serde(default)]
+    pub draft: Recipe,
     pub region: [f64; 2],
     #[serde(default)]
     pub sketch: crate::notes::Sketch,
@@ -245,6 +306,7 @@ impl Default for Project {
             tracks: vec![],
             master: 0.,
             recipe: Recipe::default(),
+            draft: Recipe::default(),
             region: [0., 10.],
             sketch: Default::default(),
         }
@@ -275,16 +337,8 @@ impl Project {
         let lane = &mut self.tracks[t].clips;
         let len = self.assets[asset].duration();
         lane.push(Clip {
-            asset,
             start: start.clamp(0., MAX_SECONDS - len),
-            offset: 0.,
-            len,
-            rate: 1.,
-            pitch: 0.,
-            gain: 0.,
-            fade_in: 0.,
-            fade_out: 0.,
-            reverse: false,
+            ..Clip::whole(asset, len)
         });
         (t, lane.len() - 1)
     }
@@ -292,13 +346,40 @@ impl Project {
         self.assets.push(a);
         self.place(self.assets.len() - 1, at, None)
     }
+    pub fn can_forget(&self, index: usize) -> bool {
+        let Some(asset) = self.assets.get(index) else {
+            return false;
+        };
+        let used_by_clip = self.tracks.iter().flat_map(|t| &t.clips).any(|c| c.asset == index);
+        let used_by_recipe = self.assets.iter().enumerate()
+            .filter(|(i, _)| *i != index)
+            .filter_map(|(_, a)| a.recipe.as_ref())
+            .chain([&self.recipe, &self.draft])
+            .any(|r| {
+                r.input.as_ref().is_some_and(|input| input.id == asset.id)
+                    || r.parent.as_ref() == Some(&asset.id)
+            });
+        !used_by_clip && !used_by_recipe
+    }
+    pub fn forget(&mut self, index: usize) -> bool {
+        if !self.can_forget(index) {
+            return false;
+        }
+        self.assets.remove(index);
+        for c in self.tracks.iter_mut().flat_map(|t| &mut t.clips) {
+            if c.asset > index {
+                c.asset -= 1;
+            }
+        }
+        true
+    }
     pub fn validate(&self) -> Result<()> {
         self.sketch.validate()?;
         for r in self
             .assets
             .iter()
             .filter_map(|a| a.recipe.as_ref())
-            .chain([&self.recipe])
+            .chain([&self.recipe, &self.draft])
         {
             ensure!(
                 (30..=300).contains(&r.bpm)
@@ -344,19 +425,7 @@ impl Project {
                     .assets
                     .get(c.asset)
                     .context("Missing media reference")?;
-                ensure!(
-                    c.start >= 0.
-                        && c.offset >= 0.
-                        && c.len > 0.
-                        && c.end() <= MAX_SECONDS + 1e-6
-                        && c.offset + c.len * c.rate <= asset.duration() + 1e-6
-                        && (0.25..=4.).contains(&c.rate)
-                        && c.pitch.abs() <= 24.
-                        && c.gain.abs() <= 60.
-                        && c.fade_in >= 0.
-                        && c.fade_out >= 0.,
-                    "Invalid clip position or controls"
-                );
+                c.validate(asset)?;
             }
         }
         Ok(())
@@ -435,6 +504,9 @@ fn media_dir(path: &Path) -> PathBuf {
 }
 impl PartialEq for Asset {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.sound, &other.sound) && self.name == other.name
+        Arc::ptr_eq(&self.sound, &other.sound)
+            && self.name == other.name
+            && self.recipe == other.recipe
+            && self.favorite == other.favorite
     }
 }

@@ -105,7 +105,30 @@ impl Studio {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     logo(ui);
-                    ui.add_space(14.);
+                    ui.add_space(10.);
+                    ui.add_enabled_ui(self.rec.is_none(), |ui| {
+                        for (editor, text) in [(false, "Create"), (true, "Editor")] {
+                            let active = editor == self.editor;
+                            if ui
+                                .add_sized(
+                                    [82., 32.],
+                                    Button::new(RichText::new(text).strong().color(if active {
+                                        BG
+                                    } else {
+                                        DIM
+                                    }))
+                                    .fill(if active { MINT } else { WELL })
+                                    .corner_radius(16),
+                                )
+                                .clicked()
+                                && !active
+                            {
+                                self.workspace(editor);
+                            }
+                        }
+                    })
+                    .response
+                    .on_hover_text("Stop recording before leaving the editor");
                     ui.separator();
                     ui.add_enabled_ui(!self.busy() && self.rec.is_none(), |ui| {
                         ui.menu_button("File", |ui| {
@@ -138,10 +161,11 @@ impl Studio {
                                 ui.close_menu()
                             }
                         });
-                        if ui
-                            .button("Import")
-                            .on_hover_text("Import audio   Ctrl I")
-                            .clicked()
+                        if self.editor
+                            && ui
+                                .button("Import")
+                                .on_hover_text("Import audio   Ctrl I")
+                                .clicked()
                         {
                             self.pick_audio()
                         }
@@ -157,7 +181,7 @@ impl Studio {
                     ui.add(
                         TextEdit::singleline(&mut self.p.name)
                             .frame(false)
-                            .desired_width(155.)
+                            .desired_width(130.)
                             .hint_text("Session name")
                             .text_color(TEXT),
                     );
@@ -165,23 +189,33 @@ impl Studio {
                         ui.colored_label(MINT, "•");
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_enabled_ui(!self.busy(), |ui| {
-                            ui.menu_button(RichText::new("Export").strong().color(MINT), |ui| {
-                                for (i, title) in ["Full mix", "Marked range", "Separate tracks"]
-                                    .iter()
-                                    .enumerate()
-                                {
-                                    if ui.button(*title).clicked() {
-                                        self.export(i == 1, i == 2);
-                                        ui.close_menu()
-                                    }
-                                }
-                                label(ui, "WAV    /    24 bit    /    48 kHz");
+                        if self.editor {
+                            ui.add_enabled_ui(!self.busy(), |ui| {
+                                ui.menu_button(
+                                    RichText::new("Export").strong().color(MINT),
+                                    |ui| {
+                                        for (i, title) in
+                                            ["Full mix", "Marked range", "Separate tracks"]
+                                                .iter()
+                                                .enumerate()
+                                        {
+                                            if ui.button(*title).clicked() {
+                                                self.export(i == 1, i == 2);
+                                                ui.close_menu()
+                                            }
+                                        }
+                                        label(ui, "WAV    /    24 bit    /    48 kHz");
+                                    },
+                                );
                             });
-                        });
+                        }
                         if ui
                             .selectable_label(
-                                self.tab == Tab::Engine,
+                                if self.editor {
+                                    self.tab == Tab::Engine
+                                } else {
+                                    self.create.engine
+                                },
                                 RichText::new(if self.ready {
                                     "ACE Step 1.5   /   Local"
                                 } else {
@@ -195,7 +229,11 @@ impl Studio {
                             )
                             .clicked()
                         {
-                            self.tab = Tab::Engine
+                            if self.editor {
+                                self.tab = Tab::Engine
+                            } else {
+                                self.create.engine = true
+                            }
                         }
                     });
                 });
@@ -208,7 +246,7 @@ impl Studio {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if let Some((b, _, name)) = &self.preview {
+                    if let Some((b, _, name, ..)) = &self.preview {
                         ui.colored_label(
                             MINT,
                             format!(
@@ -217,6 +255,9 @@ impl Studio {
                                 name.chars().take(28).collect::<String>()
                             ),
                         );
+                        if ui.small_button("Stop").clicked() {
+                            self.preview = None;
+                        }
                     }
                     if let Some(j) = &self.job {
                         ui.spinner();
@@ -244,6 +285,10 @@ impl Studio {
                     });
                 });
             });
+        if !self.editor {
+            self.create_ui_main(ctx);
+            return;
+        }
         SidePanel::left("tools")
             .resizable(true)
             .default_width(316.)
@@ -252,7 +297,7 @@ impl Studio {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     for (tab, s) in [
-                        (Tab::Create, "Create"),
+                        (Tab::Create, "Quick AI"),
                         (Tab::Clip, "Inspector"),
                         (Tab::Library, "Library"),
                     ] {
@@ -633,28 +678,24 @@ impl Studio {
                         self.select(pair)
                     }
                 }
-                if !self
-                    .p
-                    .tracks
-                    .iter()
-                    .flat_map(|t| &t.clips)
-                    .any(|c| c.asset == i)
-                    && ui.small_button("Forget").clicked()
+                if ui
+                    .add_enabled(!self.busy() && self.p.can_forget(i), Button::new("Forget").small())
+                    .on_disabled_hover_text("Audio is in use by the timeline, a draft, a take, or an active task")
+                    .clicked()
                 {
                     remove = Some(i)
                 }
             });
         }
-        if let Some(i) = remove {
-            self.p.assets.remove(i);
-            for c in self.p.tracks.iter_mut().flat_map(|t| &mut t.clips) {
-                if c.asset > i {
-                    c.asset -= 1
-                }
-            }
+        if let Some(i) = remove
+            && self.p.forget(i)
+        {
+            self.preview = None;
+            self.create.clear_details();
+            self.info("Removed unused audio from the session");
         }
     }
-    fn engine_ui(&mut self, ui: &mut Ui) {
+    pub(super) fn engine_ui(&mut self, ui: &mut Ui) {
         section(ui, "ACE Step 1.5 Turbo");
         ui.label(if self.ready {
             "Local installation detected"

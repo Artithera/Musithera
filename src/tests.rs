@@ -208,3 +208,59 @@ fn sketch_handles_overlaps_and_long_midi_deltas() -> Result<()> {
     assert!(a.sound.peaks[0] > 0.);
     Ok(())
 }
+
+#[test]
+fn create_draft_and_history_survive_session_round_trip() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("Creation.muse");
+    let mut p = fixture();
+    let source = p.assets[0].id.clone();
+    p.draft.prompt = "Ambient piano".into();
+    p.draft.bpm = 92;
+    p.draft.input = Some(Box::new(AudioInput {
+        id: source.clone(),
+        clip: Clip::whole(0, p.assets[0].duration()),
+    }));
+    let mut recipe = p.draft.clone();
+    recipe.random = false;
+    recipe.seed = 123;
+    let mut take = Asset::from_frames("Take".into(), vec![[0.1, -0.1]; 4800], Some(recipe))?;
+    take.favorite = true;
+    p.assets.push(take);
+    assert_eq!(p.recipe.bpm, 120);
+    assert_eq!(p.tracks.len(), 1);
+    p.save(&file)?;
+    let q = Project::load(&file)?;
+    assert_eq!(q.draft, p.draft);
+    assert_eq!(q.recipe.bpm, 120);
+    assert_eq!(q.tracks, p.tracks);
+    assert_eq!(q.assets[1].recipe, p.assets[1].recipe);
+    assert!(q.assets[1].favorite);
+    assert_eq!(q.draft.input.as_ref().unwrap().resolve(&q.assets)?.asset, 0);
+    Ok(())
+}
+
+#[test]
+fn forgetting_audio_preserves_source_dependencies_and_remaps_clips() -> Result<()> {
+    let mut p = fixture();
+    p.assets.insert(0, Asset::from_frames("Unused".into(), vec![[0.; 2]; 256], None)?);
+    p.tracks[0].clips[0].asset = 1;
+    let source_id = p.assets[1].id.clone();
+    p.draft.input = Some(Box::new(AudioInput {
+        id: source_id.clone(),
+        clip: Clip::whole(1, p.assets[1].duration()),
+    }));
+    assert!(p.forget(0));
+    assert_eq!(p.tracks[0].clips[0].asset, 0);
+    assert_eq!(p.draft.input.as_ref().unwrap().resolve(&p.assets)?.asset, 0);
+    p.tracks.clear();
+    assert!(!p.forget(0));
+    let mut recipe = p.draft.clone();
+    recipe.parent = Some(source_id);
+    p.assets.push(Asset::from_frames("Variation".into(), vec![[0.2; 2]; 256], Some(recipe))?);
+    p.draft = Recipe::default();
+    assert!(!p.forget(0));
+    assert!(p.forget(1));
+    assert!(p.forget(0));
+    Ok(())
+}
