@@ -1,5 +1,6 @@
 """Embedded entry point for the installed ACE Step 1.5 Python runtime."""
 import json
+import math
 import os
 import sys
 from pathlib import Path
@@ -11,12 +12,57 @@ from acestep.handler import AceStepHandler
 from acestep.inference import GenerationConfig, GenerationParams, generate_music
 
 
+def plan_song(job, request):
+    from acestep.inference import create_sample
+    from acestep.llm_inference import LLMHandler
+
+    checkpoints = Path.cwd() / "checkpoints"
+    model = "acestep-5Hz-lm-0.6B"
+    if not (checkpoints / model / "config.json").is_file():
+        raise RuntimeError("Automatic creation requires the local ACE Step 0.6B LM checkpoint. Install it or use manual mode in Advanced settings.")
+    (job / "progress").write_text("Planning song with local language model", encoding="utf-8")
+    lm = LLMHandler()
+    try:
+        status, ready = lm.initialize(
+            checkpoint_dir=str(checkpoints), lm_model_path=model,
+            backend="pt", device="cpu", dtype=torch.float32,
+        )
+        if not ready:
+            raise RuntimeError(status)
+        query = request["caption"]
+        lower = query.lower()
+        instrumental = any(word in lower for word in ("instrumental", "no vocals", "without vocals", "no singing"))
+        result = create_sample(lm, query, instrumental=instrumental)
+        if not result.success or not result.caption.strip():
+            raise RuntimeError(result.error or result.status_message or "Song planning returned no caption")
+        lyrics = result.lyrics or ""
+        instrumental = instrumental or result.instrumental or not lyrics.strip() or lyrics.strip().lower() == "[instrumental]"
+        request.update(
+            caption=result.caption[:4000],
+            lyrics="[Instrumental]" if instrumental else lyrics[:12000],
+            instrumental=bool(instrumental),
+            bpm=max(30, min(300, int(result.bpm or request["bpm"]))),
+            keyscale=result.keyscale or "",
+            vocal_language=result.language or "unknown",
+            timesignature=result.timesignature or "",
+        )
+        if result.duration is not None and math.isfinite(result.duration):
+            request["duration"] = max(10, min(240, round(result.duration)))
+        (job / "plan.json").write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
+    finally:
+        lm.unload()
+
+
 def run(job):
     request = json.loads((job / "request.json").read_text(encoding="utf-8"))
     cpu = request.pop("cpu") or not torch.cuda.is_available()
     takes = request.pop("takes")
     seed = request.pop("seed")
     mode = request["task_type"]
+    auto_plan = request.pop("auto_plan", False)
+    if auto_plan and mode == "text2music":
+        plan_song(job, request)
+    (job / "progress").write_text("Loading audio generation model", encoding="utf-8")
     if mode != "text2music":
         request["src_audio"] = str(job / "source.wav")
     elif (job / "reference.wav").is_file():
