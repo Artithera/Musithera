@@ -1,7 +1,22 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-cd /d "%~dp0" || exit /b 1
+if /i "%~1"=="--build-worker" goto worker
+
+rem Run from a temporary copy: git pull can replace this batch file mid-run.
+set "BUILD_ROOT=%~dp0"
+:snapshot
+set "BUILD_COPY=%TEMP%\musithera-build-%RANDOM%-%RANDOM%.bat"
+if exist "%BUILD_COPY%" goto snapshot
+copy /y "%~f0" "%BUILD_COPY%" >nul || exit /b 1
+"%BUILD_COPY%" --build-worker "%BUILD_ROOT%." %*
+
+:worker
+set "BUILD_COPY=%~f0"
+cd /d "%~2" || goto error
+shift
+shift
 set "MODE=auto"
+set "PULL=1"
 set "FLAGS="
 set "TEST=0"
 set "RUN=0"
@@ -15,6 +30,8 @@ if /i "%~1"=="--offline" (
     set "MODE=offline"
 ) else if /i "%~1"=="--online" (
     set "MODE=online"
+) else if /i "%~1"=="--no-pull" (
+    set "PULL=0"
 ) else if /i "%~1"=="--test" (
     set "TEST=1"
 ) else if /i "%~1"=="--run" (
@@ -31,6 +48,43 @@ shift
 goto args
 
 :preflight
+if /i "%MODE%"=="offline" set "PULL=0"
+if "%PULL%"=="0" goto toolchain
+
+where git.exe >nul 2>&1
+if errorlevel 1 (
+    echo ERROR: Git is not on PATH. Use --no-pull to build without updating.
+    goto error
+)
+git rev-parse --is-inside-work-tree >nul 2>&1
+if errorlevel 1 (
+    echo ERROR: Not a Git working tree. Use --no-pull for a source archive.
+    goto error
+)
+set "BRANCH="
+for /f "delims=" %%B in ('git symbolic-ref --quiet --short HEAD 2^>nul') do set "BRANCH=%%B"
+if not "%BRANCH%"=="main" (
+    echo ERROR: Automatic updating requires the main branch.
+    echo Run git switch main, or use --no-pull to build the current branch.
+    goto error
+)
+git diff --quiet --
+if errorlevel 1 goto dirty
+git diff --cached --quiet --
+if errorlevel 1 goto dirty
+echo.
+echo Updating from origin/main...
+git pull --ff-only origin main
+if errorlevel 1 goto failed
+git log -1 --oneline
+goto toolchain
+
+:dirty
+echo ERROR: Tracked files have local changes. Commit or stash them first.
+echo Use --no-pull to build your current changes without updating.
+goto error
+
+:toolchain
 if not exist "Cargo.toml" (
     echo ERROR: Cargo.toml not found in "%CD%".
     goto error
@@ -85,21 +139,25 @@ if "%RUN%"=="1" (
     start "" "%EXE%"
     if errorlevel 1 goto failed
 )
-exit /b 0
+set "RC=0"
+goto cleanup
 
 :help
-echo Usage: build.bat [--offline ^| --online] [--test] [--run] [--pause]
-echo   Default    Use cached dependencies when available, otherwise allow network access.
-echo   --offline  Never access the network.
+echo Usage: build.bat [--offline ^| --online] [--no-pull] [--test] [--run] [--pause]
+echo   Default    Fast-forward main from origin, then use cached Cargo dependencies if available.
+echo   --offline  Skip Git updates and use cached dependencies only.
 echo   --online   Allow Cargo network access without a cache check.
+echo   --no-pull  Build the current checkout without updating Git.
 echo   --test     Run release tests before building.
 echo   --run      Launch Musithera after a successful build.
 echo   --pause    Keep the console open if an error occurs.
-exit /b 0
+set "RC=0"
+goto cleanup
 
 :usage_error
 echo Run build.bat --help for supported options.
-exit /b 2
+set "RC=2"
+goto cleanup
 
 :error
 set "RC=1"
@@ -111,6 +169,8 @@ if "%RC%"=="0" set "RC=1"
 
 :report_failure
 echo.
-echo Build or launch failed. Exit code: %RC%.
+echo Update, build or launch failed. Exit code: %RC%.
 if "%PAUSE_ON_ERROR%"=="1" pause
-exit /b %RC%
+
+:cleanup
+del "%BUILD_COPY%" >nul 2>&1 & exit /b %RC%
