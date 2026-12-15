@@ -1,12 +1,49 @@
 # Musithera
 
-Musithera is a Windows audio workstation written in Rust. The desktop app handles recording, arrangement, editing, playback, projects and export. Generation uses a separate local ACE Step 1.5 Turbo installation through a small embedded Python adapter. No web server, account or API key is required.
+Musithera is a native Windows AI music creation application written in Rust. Describe a song, generate it locally, refine it through conversation, and edit or arrange the resulting audio in the integrated workstation. The application does not require an account, web server or API key.
 
-## Start
+## Workspaces
 
-Launch `target\release\musithera.exe`. You can pass a project or audio file as the first argument. To build from source, install a current stable Rust MSVC toolchain and the Visual Studio C++ build tools, then run `build.bat` to update and compile, `build-run.bat` to update, compile and launch, or `cargo build --release --locked` to compile directly. By default, the batch script updates the local `main` branch using `git pull --ff-only origin main`, then checks the Rust toolchain and dependency cache and reuses Cargo's existing build artifacts. It refuses to update a different branch or a working tree with modified tracked files. Use `build.bat --no-pull` to build without updating Git, `build.bat --offline` to skip Git updates and use cached dependencies only, `build.bat --test --run` to test, build and launch, or `build.bat --help` for all options.
+| Workspace | Purpose |
+| --- | --- |
+| **Compose** | Natural language song creation, local musical planning, reference audio, generation progress and follow-up prompts. |
+| **Songs** | Browse generated tracks, search, favorite, preview, inspect, download, reuse or refine songs. |
+| **Editor** | Record, import, arrange, trim, mix, process and export audio; sketch notes using the piano roll. |
 
-Audio editing works without a model. To enable generation, select **Set up engine** or **ACE Step 1.5** at the top right. Locate a trusted [ACE Step 1.5 installation](https://github.com/ACE-Music/ACE-Step-1.5) with its Python dependencies and local checkpoints. The adapter was tested with upstream revision `2e59c9d`. It uses the [Python inference interface](https://github.com/ACE-Music/ACE-Step-1.5/blob/main/docs/en/INFERENCE.md). The following files must be present.
+## Build and run on Windows
+
+Install a current stable Rust MSVC toolchain, Visual Studio C++ build tools, and Git if you want automatic updates. From the repository directory, run:
+
+```bat
+build-run.bat
+```
+
+This updates the local main branch, builds a release executable, and launches Musithera. Run `build.bat` to update and compile without launching. Both scripts keep the console open after success or failure by default; press a key to close it. A launch returns control to the build console without waiting for the application to exit.
+
+| Command | Behavior |
+| --- | --- |
+| `build.bat` | Update and compile |
+| `build-run.bat` | Update, compile and launch |
+| `build.bat --no-pull` | Build the current checkout without updating |
+| `build.bat --offline` | Skip Git updates and use only cached Cargo dependencies |
+| `build.bat --online` | Allow Cargo network access |
+| `build-run.bat --test` | Run release tests before building and launching |
+| `build.bat --no-pause` | Return the exit code without waiting for input |
+| `build.bat --help` | Show all supported flags |
+
+Automatic updates use `git pull --ff-only origin main`. The scripts refuse to update a different branch or a checkout with modified tracked files. They reuse Cargo's existing build artifacts and prefer cached dependencies when available. To compile directly without the batch scripts:
+
+```bat
+cargo build --release --locked
+```
+
+Launch `target\release\musithera.exe`; you may pass a project or audio file as its first argument.
+
+## Local AI engine
+
+Audio editing and playback work without a model. To generate music, select **Set up engine** or **ACE Step 1.5 · Local** in the navigation area and choose a trusted [ACE Step 1.5](https://github.com/ACE-Music/ACE-Step-1.5) installation. Install Python dependencies and checkpoints using the upstream instructions. The adapter targets the upstream [Python inference interface](https://github.com/ACE-Music/ACE-Step-1.5/blob/main/docs/en/INFERENCE.md); its previously documented tested revision is `2e59c9d`.
+
+The engine directory must contain:
 
 ```text
 .venv/Scripts/python.exe
@@ -16,43 +53,95 @@ checkpoints/Qwen3-Embedding-0.6B/model.safetensors
 checkpoints/vae/diffusion_pytorch_model.safetensors
 ```
 
-Musithera checks `MUSITHERA_ACE` first, then the folder saved in `%LOCALAPPDATA%\Musithera\engine.txt`, then the `ACE-Step-1.5` folder beside the source checkout at build time. The workstation runs the Python interpreter in that folder and imports its code. Projects cannot specify the interpreter. It sets Hugging Face and Transformers offline mode and requests CPU offloading on CUDA. Use **CPU only** if CUDA is unavailable or memory is constrained. The app does not install Python packages or download weights. Default AI creation additionally requires the ACE Step 5Hz language model in `checkpoints/acestep-5Hz-lm-0.6B`. It runs with the PyTorch CPU backend before audio generation so the planner and diffusion model do not compete for GPU memory. Install the checkpoint using the upstream ACE Step instructions if it is absent, or select Manual in creation Settings for direct generation.
+Default AI creation also requires the local planning checkpoint at `checkpoints/acestep-5Hz-lm-0.6B`. Choose **Manual** in creation Settings to generate without the planner. The planning model runs on CPU before the Turbo audio model loads, reducing simultaneous GPU memory demand. CUDA inference requests CPU offloading; use **CPU only** in the local engine settings when necessary. Hardware and checkpoint compatibility affect generation speed and feasibility.
 
-## Make a session
+Engine discovery checks `MUSITHERA_ACE`, then the saved path in `%LOCALAPPDATA%\Musithera\engine.txt`, then the ACE-Step-1.5 directory beside the source checkout at build time. The application launches the selected installation's Python interpreter with offline Hugging Face and Transformers settings. It does not install packages or download models automatically.
 
-1. On the **Compose** home page, type a natural language request in the centered composer and press the send button (or Ctrl+Enter). The local language model plans the musical description, lyrics, tempo, key and duration before the diffusion model renders audio. Generated songs appear in a conversation with a follow-up composer. The left navigation lists existing generation lineages as sessions; **New session** clears the creation draft without deleting songs or the arrangement. Open **Songs** for the searchable library, favorites and song details. Choose **Refine** on a song to continue from its musical description and lyrics. Choose **Manual** in **Settings** to set generation parameters yourself, including instrumental mode, reference audio, duration, tempo, key, takes, seed, diffusion steps and shift. The creation page shows planning, loading, take progress and cancellation. Playback volume is independent of the mix and WAV exports. The last monitor volume is restored on startup from `%LOCALAPPDATA%\Musithera\volume.txt`.
-2. Use **Import**, drop audio files or choose **Rec** to record the Windows default input. Press the recording control again to finish. Each source becomes a track at the playhead. Use **Library** to preview takes, recall generation settings or insert another copy. Additional takes start muted.
-3. Select **Piano roll** to enter notes on a sixteenth note grid. Drag horizontally to set length. Click a note to remove it. Change the octave to reach other pitches. **Preview** auditions the current sketch. **MIDI** saves a standard format 0 file. **Add to timeline** renders the sketch at the project tempo. The editable sketch remains in the session. Later changes require another render.
-4. Click the ruler to seek or drag across it to mark a range. **Loop** repeats the range. Move clips between tracks, drag their edges inward to trim, or use the inspector for precise source offset, duration, gain, fades, reverse, playback speed and pitch. Hold Alt to bypass beat snapping. Changing tempo adjusts the grid, echo time, sketch and future generation. Existing audio keeps its timing.
-5. Choose **Remix** to reinterpret a selected clip or **Repaint** to reconstruct the marked passage. Use a source between 10 and 240 seconds and mark at least half a second inside it. These operations use the edited clip before channel effects. Repaint keeps the source outside the selection and blends the edges inside it. Results appear muted alongside the original. Preview them in **Library** or switch the track mute buttons to compare.
-6. The inspector can also repair isolated clicks, remove DC offset and normalize a copy, or split stereo into center and side signals. These operations add audible tracks. Mute the original when auditioning the processed mix. Center and side processing does not isolate individual instruments.
-7. Use **M** for mute and **S** for solo. Select a channel for bass, treble, compression and echo. Watch the master meter and leave headroom. Export a full mix, marked range or individual tracks as stereo 24 bit WAV at 48 kHz. Track exports include channel settings, ignore mute and solo, and bypass master gain. Choose a fresh folder for track exports.
+## Creating music
+
+1. Open **Compose**, describe the music you want, and press the send button or Ctrl+Enter. Include genre, mood, instruments, vocals, structure, tempo and intended duration where useful.
+2. Follow the Musithera response in the conversation. It displays a spinner, elapsed time and reported stages such as planning, loading models, rendering takes and importing audio. Cancel when needed. Errors appear in the conversation, and failed prompts remain available to edit or retry.
+3. Preview generated audio, open **Songs** to browse your library, or choose **Refine** to continue a song's musical direction. Use **New session** to clear the creation draft without deleting existing audio.
+4. Use **Settings → Manual** to control generation mode, instrumental/vocal settings, reference audio, duration, tempo, key, takes, seed, steps and shift directly.
+
+AI creation uses a local language model to plan the musical description, lyrics, tempo, key and duration. Generation parameters guide the model but do not guarantee exact musical results. The application supports 10–240 seconds per generated take and one to four takes per request.
+
+Playback monitor volume is shared across workspaces, remembered in `%LOCALAPPDATA%\Musithera\volume.txt`, and independent of mixing and export gain.
+
+## Editing audio
+
+Import or drop audio files, or use **Rec** to record the Windows default input. The import picker supports WAV, MP3, OGG, FLAC, M4A, AAC and AIFF; actual decoding depends on the file and codec. Imported sources in Editor become tracks at the playhead.
+
+- **Arrangement:** Seek, select regions, loop, move clips between tracks, trim, change source offset, adjust gain and fades, reverse, change playback speed and pitch. Hold Alt to bypass beat snapping.
+- **Mixer:** Mute, solo, adjust channel level, pan, bass, treble, compression and echo. Watch master levels to avoid clipping.
+- **Piano roll:** Enter notes, adjust length and octave, preview the sketch, export standard format 0 MIDI, or render it to the timeline.
+- **Remix and repaint:** Use an audio source between 10 and 240 seconds. Repaint reconstructs a marked passage of at least half a second while retaining the source outside it. Editor alternatives are added muted for comparison.
+- **Processing:** Repair isolated clicks, remove DC offset, normalize a copy, or split stereo into center and side signals. Center/side processing is not instrument or vocal stem separation.
+- **Export:** Render the mix, marked range or individual tracks to stereo 24-bit WAV at 48 kHz. Track exports include channel settings but bypass mute, solo and master gain.
 
 ## Projects and recovery
 
-Save the `.muse` file and keep the adjacent `.media` directory with it. The project holds edit decisions, generation settings, the sketch and mixer state. Media is stored as float WAV with content hashes. Moving both together preserves the project without the original files. The library can forget unused items. Existing files on disk remain untouched.
+Save a `.muse` project and keep its adjacent `.media` directory with it. The project stores arrangement, media references, mixer state, generation settings and the piano roll sketch. Media is stored as float WAV with content hashes. Move both together to keep a portable project without needing the original imported files.
 
-After three seconds without edits, a background worker writes a recovery snapshot and its media under `%LOCALAPPDATA%\Musithera`. Use **File** then **Recover last session** to open it. This is one shared snapshot. Save named projects to retain earlier versions. Recovery media and project media can consume substantial disk space.
+After three seconds without edits, the application schedules a background recovery snapshot under `%LOCALAPPDATA%\Musithera`. Select **Project → Recover last session** to open it. Recovery is a single shared snapshot, not a version history; save named projects to retain previous versions. Media and undo history can consume significant disk space and memory.
 
-## Shortcuts
+## Keyboard shortcuts
 
 | Keys | Action |
 | --- | --- |
+| Ctrl+Enter | Submit a Compose prompt |
 | Space | Play, pause or stop a preview |
-| Home | Return to start |
-| S | Split the selected clip at the playhead |
-| Ctrl D | Duplicate after the selected clip |
-| Delete | Remove the selected clip |
-| Ctrl Z / Ctrl Y | Undo / redo |
-| Ctrl I | Import audio |
-| Ctrl S / Ctrl Shift S | Save / save as |
+| Home | Return to the start in Editor |
+| S | Split selected clip |
+| Ctrl+D | Duplicate selected clip after itself |
+| Delete | Remove selected clip |
+| Ctrl+Z / Ctrl+Y | Undo / redo |
+| Ctrl+I | Import audio |
+| Ctrl+S / Ctrl+Shift+S | Save / save as |
 
-## Limits
+## Troubleshooting
 
-The app holds decoded audio in memory. A source may contain up to 30 minutes and a session up to one hour of source media. Recording stops at ten minutes. Undo history may keep earlier audio in memory. The mixer uses the Windows default devices. The project contains one piano roll sketch of up to 16 bars in 4/4. Its synthesizer offers two basic timbres. Playback speed also changes pitch. The separate grain based pitch control can introduce artifacts. Master peaks above full scale clip.
+| Issue | What to check |
+| --- | --- |
+| Update blocked by local modifications | Commit or stash your changes, or use `--no-pull`. Do not discard work just to update. |
+| Build cannot find Cargo | Install the Rust MSVC toolchain and reopen the terminal. |
+| Offline dependency cache incomplete | Use the default build or `--online` to permit dependency retrieval. |
+| Engine not found | Select the ACE Step root containing its Python environment and required checkpoints. Check whether `MUSITHERA_ACE` overrides the saved path. |
+| Planner checkpoint missing | Install the local 0.6B checkpoint or switch to Manual. |
+| Generation stalls or runs out of memory | Observe the current stage, try a shorter duration or fewer takes, use CPU mode if appropriate, and inspect the reported error. |
 
-The generation adapter uses the Turbo diffusion model with a separate optional planning language model in AI creation mode. Manual mode can run without the planning model. The controls guide generation and cannot guarantee exact musical timing, lyrics or key. Generation from a description supports 10 to 240 seconds per take. Available memory can limit long jobs. The app does not host VST plugins, import MIDI, compensate recording latency or provide automatic vocal stem extraction.
+## Limitations
 
-## Verification
+Decoded media is held in memory. Individual sources are limited to 30 minutes and a session to one hour of source media. Recording stops at ten minutes. The piano roll contains one sketch of up to 16 bars in 4/4 and has two basic synthesized timbres. Playback speed changes pitch; separate grain-based pitch shifting can introduce artifacts. Master peaks above full scale clip.
 
-Run `cargo test --release --locked` for local tests and `cargo clippy --release --all-targets --locked -- -D warnings` for lint checks. The optional `cargo test --release --locked local_round_trip -- --ignored --nocapture` invokes the installed ACE Step model three times. It checks generation, remixing and reconstruction for nonempty output and duration. It does not rate musical quality.
+Musithera does not currently host VST plugins, import MIDI, compensate recording latency or automatically isolate vocal stems. Model quality and exact adherence to instructions are not guaranteed.
+
+## Architecture and development
+
+Rust owns the native UI, shared state, project storage, audio rendering and playback. A small embedded Python adapter interfaces with the local ACE Step runtime.
+
+```text
+src/
+  main.rs              Native app entry point
+  studio.rs            Shared application state and background jobs
+  studio/              Compose, Songs, Editor UI, timeline and preferences
+  project.rs           Project storage, assets and validation
+  audio.rs             Audio rendering and playback
+  notes.rs             Piano roll synthesis and MIDI export
+  record.rs            Recording
+  engine.rs            Local inference process integration
+  ace.py               Embedded ACE Step adapter
+  tests.rs             Shared regression tests
+AGENTS.md              Agent entry point and approval workflow
+.agents/               Flat workflow, architecture and design guidance
+```
+
+Development follows a two phase process: review and approve the implementation plan, then modify and verify the repository. See [AGENTS.md](AGENTS.md) for repository instructions.
+
+```bat
+cargo check --locked
+cargo test --release --locked
+cargo clippy --release --all-targets --locked -- -D warnings
+```
+
+The optional `cargo test --release --locked local_round_trip -- --ignored --nocapture` runs actual local generation, remix and reconstruction when the engine and checkpoints are available. It checks nonempty output and duration, not subjective musical quality.

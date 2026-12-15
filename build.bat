@@ -1,5 +1,8 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
+set "PAUSE_AT_END=1"
+rem Honor --no-pause even if creating the worker or entering the project fails.
+call :pause_policy %*
 if /i "%~1"=="--build-worker" goto worker
 
 rem Run from a temporary copy: git pull can replace this batch file mid-run.
@@ -10,7 +13,8 @@ if exist "%BUILD_COPY%" goto snapshot
 copy /y "%~f0" "%BUILD_COPY%" >nul
 if errorlevel 1 (
     echo ERROR: Unable to create a temporary build script in "%TEMP%".
-    pause
+    echo Build failed. Exit code: 1.
+    if "%PAUSE_AT_END%"=="1" pause
     exit /b 1
 )
 "%BUILD_COPY%" --build-worker "%BUILD_ROOT%." %*
@@ -18,7 +22,6 @@ if errorlevel 1 (
 :worker
 if /i "%~nx0"=="build.bat" exit /b 2
 set "BUILD_COPY=%~f0"
-set "PAUSE_ON_ERROR=1"
 set "RUN=0"
 cd /d "%~2" || goto error
 shift
@@ -46,9 +49,9 @@ if /i "%~1"=="--offline" (
 ) else if /i "%~1"=="--run" (
     set "RUN=1"
 ) else if /i "%~1"=="--pause" (
-    set "PAUSE_ON_ERROR=1"
+    set "PAUSE_AT_END=1"
 ) else if /i "%~1"=="--no-pause" (
-    set "PAUSE_ON_ERROR=0"
+    set "PAUSE_AT_END=0"
 ) else if /i "%~1"=="--help" (
     goto help
 ) else (
@@ -149,9 +152,10 @@ echo Build successful: "%EXE%"
 if "%RUN%"=="1" (
     start "" "%EXE%"
     if errorlevel 1 goto failed
+    echo Musithera launched.
 )
 set "RC=0"
-goto cleanup
+goto report_result
 
 :help
 echo Usage: build.bat [--offline ^| --online] [--no-pull] [--test] [--run] [--pause ^| --no-pause]
@@ -161,10 +165,10 @@ echo   --online   Allow Cargo network access without a cache check.
 echo   --no-pull  Build the current checkout without updating Git.
 echo   --test     Run release tests before building.
 echo   --run      Launch Musithera after a successful build.
-echo   --pause    Keep the console open if an error occurs. This is the default.
-echo   --no-pause Return immediately on failure for automation.
+echo   --pause    Pause at the end on success or failure. This is the default.
+echo   --no-pause Return immediately on success or failure for automation.
 set "RC=0"
-goto cleanup
+goto report_result
 
 :usage_error
 echo Run build.bat --help for supported options.
@@ -180,9 +184,22 @@ set "RC=%ERRORLEVEL%"
 if "%RC%"=="0" set "RC=1"
 
 :report_failure
-echo.
-echo Update, build or launch failed. Exit code: %RC%.
-if "%PAUSE_ON_ERROR%"=="1" pause
+goto report_result
 
-:cleanup
+:report_result
+echo.
+if "%RC%"=="0" (
+    echo Completed successfully. Exit code: 0.
+) else (
+    echo Update, build or launch failed. Exit code: %RC%.
+)
+if "%PAUSE_AT_END%"=="1" pause
+rem Preserve the build result even if PAUSE or DEL changes ERRORLEVEL.
 del "%BUILD_COPY%" >nul 2>&1 & exit /b %RC%
+
+:pause_policy
+if "%~1"=="" exit /b 0
+if /i "%~1"=="--pause" set "PAUSE_AT_END=1"
+if /i "%~1"=="--no-pause" set "PAUSE_AT_END=0"
+shift
+goto pause_policy

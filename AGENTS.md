@@ -1,37 +1,33 @@
 # AGENTS.md
 
-## Project
+## Authority and workflow
 
-Musithera is a local Windows music creation application. Compose is the primary experience: a centered natural language composer, generation conversations, and a separate Songs library. The Editor is a secondary, fully functional audio workstation. Keep their visual language consistent without moving editor complexity onto the Compose home page.
+Musithera is maintained through a two phase workflow. The user's latest explicit instructions take precedence over repository guidance.
 
-## Repository map
+1. **Plan:** Understand the request, inspect the relevant source read-only when useful, identify the root cause or requirements, and propose a focused plan with affected components, tradeoffs and verification. Distinguish facts from hypotheses. Do not modify files, create commits, or change remote state until the user approves.
+2. **Implement:** Once approved, execute the approved scope using the GitHub connector or the available repository checkout. Follow the supporting instructions below, review the actual diff, verify what the environment permits, and report results. Do not substitute a prompt for repository work when direct access is available. If new evidence requires a material change of scope, return to planning before making that change.
 
-- `src/main.rs`: native eframe application entry point.
-- `src/studio.rs` and `src/studio/`: shared application state, Compose, library, Editor, timeline, and controls.
-- `src/audio.rs`, `src/notes.rs`, `src/record.rs`: audio rendering, playback, notes, and recording.
-- `src/project.rs`: portable .muse projects, media, validation, and recovery.
-- `src/engine.rs`, `src/ace.py`: local ACE Step inference integration.
-- `src/tests.rs`: core regression tests. Additional tests live alongside their implementations.
-- `build.bat`, `build-run.bat`: Windows build and launch entry points.
+An approval with edits authorizes only the amended plan. Do not ask for repeated approval for routine implementation details within scope. Do not modify unrelated features.
 
-## Engineering rules
+## Product direction
 
-- Inspect the current implementation and relevant tests before editing. Diagnose causes, not just symptoms.
-- Preserve existing behavior and user work. Make coherent changes across affected views; avoid unrelated refactors and speculative features.
-- Prefer Rust and existing dependencies. Keep Python confined to the local inference adapter. Do not introduce remote services, automatic model downloads, or new dependencies without a concrete need.
-- Keep inference, long audio processing, and project I/O off the UI thread. Preserve cancellation, recovery, and error reporting.
-- Keep app preferences separate from project content. Playback monitor volume must not affect the project mix, exports, undo history, or dirty state.
-- Maintain the Compose visual design in the Editor, Songs, and settings. Avoid unnecessary controls, layout changes, and inconsistent styling.
-- Preserve offline operation and portable project compatibility. Never expose private audio or credentials.
+Musithera is a native, local-first Windows AI music creation application written in Rust. Compose is the primary experience, Songs is the separate music library, and Editor is the secondary audio workstation. Keep existing editing capabilities while making music creation simple and visually coherent. No web server or account is required.
 
-## Workflow
+## Load relevant context
 
-Read the applicable instructions before changing code. For work matching the following skills, read their SKILL.md and follow their workflow:
+Read the following flat documents according to the task. They are repository guidance, not auto-discovered Codex skills.
 
-- UI, interaction, and visual consistency: `.agents/skills/musithera-ui/SKILL.md`
-- Audio generation and engine integration: `.agents/skills/musithera-generation/SKILL.md`
-- Regression testing, builds, and release verification: `.agents/skills/musithera-verification/SKILL.md`
+- [.agents/workflow.md](.agents/workflow.md): approval, investigation, implementation, commits, verification and reporting. Read for every implementation task.
+- [.agents/architecture.md](.agents/architecture.md): source map, application state, persistence, audio and inference invariants. Read for application code or build changes.
+- [.agents/design.md](.agents/design.md): Compose, Songs, Editor, interaction and progress feedback conventions. Read for UI or UX changes.
 
-Use the nearest applicable nested AGENTS.md if one exists. For nontrivial changes, identify affected components and acceptance criteria before implementation. Verify the actual result rather than assuming it works.
+Inspect the current branch and actual source before changing code. Treat documentation as orientation, not proof of the current implementation. Follow any more specific nested AGENTS.md when present.
 
-Run relevant tests and `cargo check --locked` before committing when the environment supports them; use `cargo test --locked` and `cargo build --release --locked` for broad changes. Use `build.bat --no-pull --test` on Windows to avoid updating the checkout mid-task. Do not claim tests, compilation, or runtime behavior were verified if they were not. Report blockers and remaining checks. Keep commits focused; do not force-push or trigger premature CI runs.
+## Non-negotiable engineering rules
+
+- Correctness and verified behavior take priority over speed, minimal line counts, or completing a task at all costs. Diagnose root causes instead of accumulating speculative patches.
+- Preserve existing user work and project compatibility. Never reset, discard, force-push or overwrite unrelated changes.
+- Prefer existing Rust dependencies and native egui components; keep Python confined to the local ACE Step adapter. Do not add remote services, automatic downloads, or dependencies without justification.
+- Keep long-running work off the UI thread, preserve cancellation and diagnostics, and avoid fake progress. Separate app preferences from project and export state.
+- Do not claim a build, test, model run, visual check, or successful push without evidence. Report exact blockers and residual risks. Never trigger CI prematurely or promise later work.
+- Keep README documentation consistent with implemented behavior; do not advertise hypothetical features.
