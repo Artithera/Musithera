@@ -26,14 +26,6 @@ impl Studio {
         }
         // Same application navigation as Compose; only the workspace content changes.
         self.navigation_panel(ctx);
-        TopBottomPanel::bottom("editor-player")
-            .frame(BoxFrame::new().fill(FLOOR).stroke(Stroke::new(1_f32, BORDER))
-                .corner_radius(9).outer_margin(Margin::symmetric(4, 4))
-                .inner_margin(Margin::symmetric(12, 8)))
-            .show(ctx, |ui| {
-                self.transport_ui(ui);
-                self.editor_status(ui);
-            });
         if self.editor_inspector {
         SidePanel::right("editor-inspector")
             .resizable(true)
@@ -92,6 +84,21 @@ impl Studio {
                     });
             });
         }
+        // Reserve the inspector first, just as Chat reserves its overview.
+        // The song player is the bottommost central panel; the arrangement
+        // transport remains immediately above it and is mix-specific.
+        let song_player = self.has_song_player();
+        if song_player {
+            self.now_playing_panel(ctx);
+        }
+        TopBottomPanel::bottom("editor-player")
+            .frame(BoxFrame::new().fill(FLOOR).stroke(Stroke::new(1_f32, BORDER))
+                .corner_radius(9).outer_margin(Margin::symmetric(4, 4))
+                .inner_margin(Margin::symmetric(12, 8)))
+            .show(ctx, |ui| {
+                self.transport_ui(ui, !song_player);
+                self.editor_status(ui);
+            });
         CentralPanel::default().frame(card()).show(ctx, |ui| {
             self.editor_header(ui);
             if self.master_view {
@@ -136,7 +143,7 @@ impl Studio {
                     label(ui, "WAV · 24 bit · 48 kHz");
                 });
             });
-            if primary(ui, if self.playback.is_some() { "Pause" } else { "Play" }, vec2(76.,32.)) { self.toggle(); }
+            if primary(ui, if self.playback.is_some() { "Pause mix" } else { "Play mix" }, vec2(96.,32.)) { self.toggle_mix(); }
         });
         ui.add_space(8.);
         ui.horizontal_wrapped(|ui| {
@@ -179,12 +186,6 @@ impl Studio {
     }
     fn editor_status(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            if let Some((b, _, name, ..)) = &self.preview {
-                ui.colored_label(ACCENT, format!("Preview · {} · {}", time(b.position()),
-                    name.chars().take(28).collect::<String>()));
-                if ui.small_button("Pause preview").clicked() { self.pause_song_preview(); }
-            }
-            self.editor_resume_song(ui);
             if let Some(job) = &self.job {
                 ui.spinner();
                 label(ui, &format!("{} s", job.started.elapsed().as_secs()));
@@ -522,7 +523,7 @@ impl Studio {
             label(ui, s)
         }
     }
-    fn transport_ui(&mut self, ui: &mut Ui) {
+    fn transport_ui(&mut self, ui: &mut Ui, show_volume: bool) {
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!self.undo.is_empty() && !self.busy(), |ui| {
                 if icons::button(ui, Glyph::Undo, "Undo", vec2(33.,32.), C::TRANSPARENT).clicked() { self.history(false); }
@@ -534,28 +535,29 @@ impl Studio {
             if icons::button(ui, Glyph::SkipBack, "Return to start", vec2(33.,32.), C::TRANSPARENT).clicked() {
                 self.seek(0.); self.view = 0.;
             }
-            if icons::button(ui, Glyph::Stop, "Stop and rewind", vec2(33.,32.), C::TRANSPARENT).clicked() {
-                self.playback = None; self.preview = None; self.seek(0.); self.view = 0.;
+            if icons::button(ui, Glyph::Stop, "Stop mix and rewind", vec2(33.,32.), C::TRANSPARENT).clicked() {
+                self.playback = None; self.seek(0.); self.view = 0.;
             }
-            if icons::button(ui, if self.playback.is_some() || self.preview.is_some() { Glyph::Pause } else { Glyph::Play },
-                "Play / pause (Space)", vec2(45.,40.), ACCENT).clicked() { self.toggle(); }
+            if icons::button(ui, if self.playback.is_some() { Glyph::Pause } else { Glyph::Play },
+                "Play / pause arrangement", vec2(45.,40.), ACCENT).clicked() { self.toggle_mix(); }
             if icons::button(ui, Glyph::SkipNext, "Seek to end", vec2(33.,32.), C::TRANSPARENT).clicked() {
                 self.seek(self.p.length()); self.view = (self.cursor - 3.).max(0.);
             }
-            let (position, duration) = self.preview.as_ref().map_or((self.cursor, self.p.length()), |(b, end, ..)| (b.position(), *end));
-            ui.label(RichText::new(time(position)).monospace().size(16.).color(TEXT));
-            label(ui, &format!("/ {}", time(duration)));
+            ui.label(RichText::new(time(self.cursor)).monospace().size(16.).color(TEXT));
+            label(ui, &format!("/ {}", time(self.p.length())));
             ui.separator();
             let recording = self.rec.as_ref().map(|r| r.started.elapsed().as_secs());
             if ui.button(RichText::new(recording.map_or("● Rec".into(), |s| format!("■ {s}s"))).color(CORAL))
                 .on_hover_text("Record the default input").clicked() { self.record(); }
             ui.toggle_value(&mut self.repeat, "Loop").on_hover_text("Repeat the marked range");
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(Vec2::splat(17.), Sense::hover());
-                icons::draw(ui.painter(), r, Glyph::Volume, DIM);
-                ui.spacing_mut().slider_width = 82.;
-                self.volume_ui(ui);
-            });
+            if show_volume {
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(17.), Sense::hover());
+                    icons::draw(ui.painter(), r, Glyph::Volume, DIM);
+                    ui.spacing_mut().slider_width = 82.;
+                    self.volume_ui(ui);
+                });
+            }
         });
     }
     fn mixer_ui(&mut self, ui: &mut Ui) {

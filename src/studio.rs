@@ -245,7 +245,14 @@ impl Studio {
             self.pause_song_preview();
             return;
         }
+        self.toggle_mix();
+    }
+
+    // Explicit Editor transport controls target the arrangement, not the
+    // independent song preview. Starting the mix replaces an active preview.
+    fn toggle_mix(&mut self) {
         if self.playback.take().is_some() { return; }
+        self.pause_song_preview();
         if self.repeat {
             if self.cursor < self.p.region[0] || self.cursor >= self.p.region[1] {
                 self.cursor = self.p.region[0]

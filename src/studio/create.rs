@@ -469,11 +469,6 @@ impl Studio {
         self.navigation_panel(ctx);
         let chat_sidebar = !self.home && !self.create.songs && !self.create.hide_chat_panel
             && ctx.screen_rect().width() >= 1160.;
-        if !chat_sidebar && (!self.home || self.preview.is_some() || self.playback.is_some() || self.create.playing.is_some()) {
-            TopBottomPanel::bottom("creation-player")
-                .frame(Card::new().fill(NAV).stroke(Stroke::new(1_f32, BORDER)).inner_margin(Margin::symmetric(12, 9)))
-                .show(ctx, |ui| self.player_ui(ui));
-        }
         if chat_sidebar {
             SidePanel::right("chat-overview").resizable(true).default_width(274.)
                 .width_range(230.0..=340.).frame(Card::new().fill(FLOOR).inner_margin(12))
@@ -489,6 +484,9 @@ impl Studio {
                 .frame(Card::new().fill(FLOOR).inner_margin(14))
                 .show(ctx, |ui| self.take_details(ui, i));
         }
+        // Both sidebars must claim their full height before the player claims
+        // the bottom edge of the remaining central workspace.
+        self.now_playing_panel(ctx);
         CentralPanel::default()
             .frame(Card::new().fill(FLOOR).inner_margin(22))
             .show(ctx, |ui| {
@@ -715,16 +713,7 @@ impl Studio {
                 if nav_button(ui, Glyph::Music, "Browse songs", false) { self.navigate(Destination::Song(usize::MAX)); }
                 if nav_button(ui, Glyph::Editor, "Open editor", false) { self.navigate(Destination::Editor); }
             });
-            ui.add_space(7.);
-            info_card().show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                ui.label(RichText::new("Now playing").strong().size(16.));
-                self.compact_player(ui);
-            });
         });
-    }
-    fn compact_player(&mut self, ui: &mut Ui) {
-        self.shared_player(ui, true);
     }
     pub(super) fn prepare_home(&mut self) {
         // A Home draft is independent of the active conversation. Save that
@@ -1433,16 +1422,6 @@ impl Studio {
             self.play_take(i, 0.);
         }
     }
-    pub(super) fn editor_resume_song(&mut self, ui: &mut Ui) {
-        if self.preview.is_none() && self.playback.is_none() && self.rec.is_none()
-            && let Some(i) = self.create.playing.filter(|&i| self.p.assets.get(i).is_some())
-        {
-            let name = short(&self.p.assets[i].name, 28);
-            if ui.small_button(if self.create.position > 0. { format!("Resume · {name}") } else { format!("Play song · {name}") }).clicked() {
-                self.toggle_take(i);
-            }
-        }
-    }
     pub(super) fn pause_song_preview(&mut self) {
         if let Some((b, _, _, id)) = self.preview.take()
             && self.create.playing.and_then(|i| self.p.assets.get(i)).is_some_and(|a| a.id == id)
@@ -1458,10 +1437,16 @@ impl Studio {
             self.toggle_take(i);
         }
     }
-    fn player_ui(&mut self, ui: &mut Ui) {
-        self.shared_player(ui, false);
+    pub(super) fn has_song_player(&self) -> bool {
+        self.preview.is_some() || (self.playback.is_none()
+            && self.create.playing.is_some_and(|i| i < self.p.assets.len()))
     }
-    fn shared_player(&mut self, ui: &mut Ui, compact: bool) {
+
+    pub(super) fn now_playing_panel(&mut self, ctx: &Context) {
+        now_playing_footer().show(ctx, |ui| self.player_ui(ui));
+    }
+
+    fn player_ui(&mut self, ui: &mut Ui) {
         if let Some(b) = &self.playback {
             let position = b.position();
             ui.horizontal_wrapped(|ui| {
@@ -1481,15 +1466,10 @@ impl Studio {
             return;
         }
         let Some(i) = self.create.playing.filter(|&i| self.p.assets.get(i).is_some()) else {
-            if compact {
-                label(ui, "Select a song to listen.");
-                self.volume_ui(ui);
-            } else {
-                ui.horizontal(|ui| {
-                    label(ui, "Nothing playing");
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.volume_ui(ui));
-                });
-            }
+            ui.horizontal(|ui| {
+                label(ui, "Nothing playing");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.volume_ui(ui));
+            });
             return;
         };
         ui.push_id("player-card", |ui| self.take_row(ui, i, 0));
@@ -1508,9 +1488,45 @@ impl Studio {
     }
 }
 
+// Call only after all side panels and before the central panel. egui then
+// allocates this footer entirely inside the unclaimed workspace rectangle.
+fn now_playing_footer() -> TopBottomPanel {
+    TopBottomPanel::bottom("now-playing")
+        .frame(Card::new().fill(NAV).stroke(Stroke::new(1_f32, BORDER))
+            .inner_margin(Margin::symmetric(12, 9)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn now_playing_stays_between_full_height_sidebars() {
+        for (width, right_width) in [(1200., 0.), (1440., 274.), (1600., 340.)] {
+            let ctx = Context::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 800.));
+            let _ = ctx.run(RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                let left = SidePanel::left("test-left").exact_width(212.)
+                    .resizable(false).show(ctx, |ui| { ui.label("Navigation"); }).response.rect;
+                let right = if right_width > 0. {
+                    Some(SidePanel::right("test-right").exact_width(right_width)
+                        .resizable(false).show(ctx, |ui| { ui.label("Overview"); }).response.rect)
+                } else { None };
+                let footer = now_playing_footer().show(ctx, |ui| {
+                    ui.label("Now playing");
+                }).response.rect;
+                let center = CentralPanel::default().show(ctx, |_| {}).response.rect;
+                assert!((footer.left() - left.right()).abs() <= 2.);
+                assert!((footer.right() - right.map_or(screen.right(), |r| r.left())).abs() <= 2.);
+                assert!((footer.bottom() - screen.bottom()).abs() <= 2.);
+                assert!((left.bottom() - screen.bottom()).abs() <= 2.);
+                if let Some(right) = right {
+                    assert!((right.bottom() - screen.bottom()).abs() <= 2.);
+                }
+                assert!(center.bottom() <= footer.top() + 2.);
+            });
+        }
+    }
 
     #[test]
     fn progress_tracks_real_stages_without_duplicates() {
