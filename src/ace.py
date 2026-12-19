@@ -192,19 +192,21 @@ def ensure_planner(progress):
 def target_style(query):
     """Turn a conversational transformation request into a concise target brief."""
     original = " ".join(str(query or "").split()).strip()
-    target = original
     target = re.sub(
-        r"^(?:please\s+)?(?:remix|transform|convert|rework|reimagine)\s+"
-        r"(?:(?:the|this|my|that|original|entire|whole|full|source|attached)\s+)*"
-        r"(?:song|track|recording|audio|composition|piece)\s+(?:into|as|with|by)\s+",
+        r"^(?:please\\s+)?(?:can\\s+you|could\\s+you|i\\s+want(?:\\s+you)?(?:\\s+to)?|i'd\\s+like(?:\\s+you)?(?:\\s+to)?)\\s+",
+        "", original, flags=re.I)
+    target = re.sub(
+        r"^(?:please\\s+)?(?:remix|transform|convert|rework|reimagine)\\s+"
+        r"(?:(?:the|this|my|that|original|entire|whole|full|source|attached)\\s+)*"
+        r"(?:song|track|recording|audio|composition|piece)\\s+(?:into|as|with|by)\\s+",
         "", target, flags=re.I)
     target = re.sub(
-        r"^(?:please\s+)?(?:make|turn|give)\s+(?:(?:it|the\s+song|this\s+track|the\s+track|the\s+mix)\s+)",
+        r"^(?:please\\s+)?(?:make|turn|give)\\s+"
+        r"(?:(?:it|the\\s+song|this\\s+song|my\\s+song|the\\s+track|this\\s+track|my\\s+track|the\\s+music|the\\s+mix)\\s+)",
         "", target, flags=re.I)
-    target = re.sub(r"^(?:please\s+)?(?:i\s+want|i'd\s+like|can\s+you|could\s+you)\s+", "", target, flags=re.I)
-    target = re.sub(r"^an?\s+", "", target, flags=re.I)
-    target = re.sub(r"(?<=\.\s)Preserve\s+", "Preserved ", target, flags=re.I)
-    target = re.sub(r"\bwhile introducing\b", "with", target, flags=re.I)
+    target = re.sub(r"^an?\\s+", "", target, flags=re.I)
+    target = re.sub(r"(?<=\\.\\s)Preserve\\s+", "Preserved ", target, flags=re.I)
+    target = re.sub(r"\\bwhile introducing\\b", "with", target, flags=re.I)
     target = target.strip(" ,")
     if target:
         target = target[0].upper() + target[1:]
