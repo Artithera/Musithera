@@ -462,5 +462,82 @@ class RenderTakeDurationTests(unittest.TestCase):
         self.assertEqual(metadata['duration'], duration)
 
 
+
+
+
+class RenderRecoveryTests(unittest.TestCase):
+    def invoke(self, profiles, first_error):
+        import contextlib
+        import io
+        import traceback
+
+        render_attempts = []
+        loaded_devices = []
+        progress_messages = []
+        stderr = io.StringIO()
+
+        def render_take(*_args, **_kwargs):
+            render_attempts.append(True)
+            if len(render_attempts) == 1:
+                raise RuntimeError(first_error)
+            return 30.0
+
+        namespace = {
+            'profile_key': lambda *_args, **_kwargs: None,
+            'read_profiles': lambda: {},
+            'ordered_profiles': lambda available, _cached: available,
+            'recovery_profiles': lambda *_args: profiles,
+            'load_audio_model': lambda device, *_args: loaded_devices.append(device),
+            'render_take': render_take,
+            'write_profile': lambda *_args: None,
+            'release_audio': lambda: None,
+            'audio_handler': types.SimpleNamespace(musithera_applied_profile='native'),
+            'numerical_failure': lambda message: 'nan or inf latent' in message.casefold(),
+            'traceback': traceback,
+            'sys': sys,
+        }
+        tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
+        function = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == 'render_with_recovery'
+        )
+        exec(
+            compile(ast.Module(body=[function], type_ignores=[]), str(SOURCE), 'exec'),
+            namespace,
+        )
+        progress = types.SimpleNamespace(set=progress_messages.append)
+        with contextlib.redirect_stderr(stderr):
+            result = namespace['render_with_recovery'](
+                Path('.'),
+                {'task_type': 'lego', 'duration': 30, 'lyrics': ''},
+                'lego', 123, 0, 1, progress, 'auto',
+                'cuda', 'float16', (6, 1), 8 * 1024 ** 3,
+                'acestep-v15-base', track_name='drums',
+            )
+        return result, loaded_devices, stderr.getvalue(), progress_messages
+
+    def test_cuda_numerical_failure_logs_traceback_before_cpu_retry(self):
+        result, devices, log, progress = self.invoke(
+            [('cuda', 'float16', 'lyric-tail'), ('cpu', 'float32', 'native')],
+            'Generation produced NaN or Inf latents',
+        )
+        self.assertEqual(result, (30.0, 'cpu', 'float32', 'native'))
+        self.assertEqual(devices, ['cuda', 'cpu'])
+        self.assertIn('[Musithera recovery]', log)
+        self.assertIn('RuntimeError: Generation produced NaN or Inf latents', log)
+        self.assertTrue(any('NaN or Inf latents' in message for message in progress))
+
+    def test_cuda_oom_skips_wider_gpu_retry(self):
+        result, devices, _log, _progress = self.invoke(
+            [
+                ('cuda', 'float16', 'lyric-tail'),
+                ('cuda', 'float16', 'lyric-full'),
+                ('cpu', 'float32', 'native'),
+            ],
+            'CUDA out of memory',
+        )
+        self.assertEqual(result, (30.0, 'cpu', 'float32', 'native'))
+        self.assertEqual(devices, ['cuda', 'cpu'])
+
 if __name__ == '__main__':
     unittest.main()
