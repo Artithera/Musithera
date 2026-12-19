@@ -460,6 +460,14 @@ def understand_source_music(audio_codes, progress, job_dir=None):
     return bounded_text(caption, 384)
 
 
+def source_audio_analysis_path(job, mode, extension):
+    """Return the original, unpadded source WAV used only for style analysis."""
+    if mode not in ("cover", "repaint"):
+        return None
+    filename = "source-original.wav" if extension else "source.wav"
+    return Path(job) / filename
+
+
 def target_style(query):
     """Turn a conversational transformation request into a concise target brief."""
     original = " ".join(str(query or "").split()).strip()
@@ -2003,7 +2011,7 @@ def run_stem_generation(job, request, setting, takes, seed, stem_mode,
     if "global_caption" not in inspect.signature(GenerationParams).parameters:
         raise RuntimeError("This ACE Step installation lacks global_caption support for synchronized Lego stem generation. Update the local ACE Step 1.5 runtime.")
 
-    source_audio_path = job / "source.wav" if mode in ("cover", "repaint") else None
+    source_audio_path = source_audio_analysis_path(job, mode, extension)
     origin = plan_song(
         request, user_query, source, progress,
         source_audio_path=source_audio_path, precision_setting=setting,

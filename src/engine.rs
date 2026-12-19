@@ -340,6 +340,11 @@ pub fn generate(
         }
         if r.mode == "extend" {
             let source: Vec<_> = audio::source(p, c).collect();
+            if r.auto_plan {
+                // Style analysis must use the real recording, not the silence
+                // padding supplied to native repaint for the new section.
+                audio::write_wav(&dir.join("source-original.wav"), source.iter().copied())?;
+            }
             let extra = frames(r.duration as f64);
             let (total, mut span) = extension_span(source.len(), extra, r.extend_beginning)?;
             // ACE Step 1.5 works in 1920-sample latent frames at 48 kHz.

@@ -13,7 +13,7 @@ except ImportError:
     torch = None
 
 SOURCE = Path(__file__).resolve().parents[1] / 'src' / 'ace.py'
-FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'source_style_prompt', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning', '_mentions_any', '_negates_any', 'plan_stem_tracks', 'stem_track_caption', 'lego_instruction', '_seed_for_stem', 'recovery_profiles', 'lyrics_for_stem', 'profile_needs_decoder_diagnostics', 'ordered_profiles', 'plan_cuda_layer_prefix', 'stem_generation_settings', 'decoder_profile_family', 'decoder_vram_reserve', 'module_tensors_on_device', 'local_checkpoint_ready'}
+FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'source_style_prompt', 'source_audio_analysis_path', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning', '_mentions_any', '_negates_any', 'plan_stem_tracks', 'stem_track_caption', 'lego_instruction', '_seed_for_stem', 'recovery_profiles', 'lyrics_for_stem', 'profile_needs_decoder_diagnostics', 'ordered_profiles', 'plan_cuda_layer_prefix', 'stem_generation_settings', 'decoder_profile_family', 'decoder_vram_reserve', 'module_tensors_on_device', 'local_checkpoint_ready'}
 
 
 class ProgressLoggingTests(unittest.TestCase):
@@ -91,6 +91,19 @@ class ConditioningTests(unittest.TestCase):
         )
         self.ns['validate_conditioning'](request)
         return result
+
+    def test_extension_analysis_uses_unpadded_original_audio(self):
+        job = Path("job")
+        self.assertEqual(
+            self.ns["source_audio_analysis_path"](job, "repaint", True),
+            job / "source-original.wav",
+        )
+        self.assertEqual(
+            self.ns["source_audio_analysis_path"](job, "cover", False),
+            job / "source.wav",
+        )
+        self.assertIsNone(self.ns["source_audio_analysis_path"](job, "text2music", False))
+        self.assertIsNone(self.ns["source_audio_analysis_path"](job, "lego", False))
 
     def test_source_audio_is_understood_before_planner_formatting(self):
         events = []
