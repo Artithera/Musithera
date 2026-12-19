@@ -1083,7 +1083,13 @@ def render_with_recovery(job, request, mode, seed, index, total, progress, setti
     profiles = recovery_profiles(initial_device, initial_precision, capability, total_vram, mode)
     key = profile_key(request, capability, total_vram, model_name) if setting == "auto" and initial_device == "cuda" else None
     if setting == "auto":
-        profiles = ordered_profiles(profiles, read_profiles().get(key))
+        cached = read_profiles().get(key)
+        if (isinstance(cached, (list, tuple)) and len(cached) == 3
+                and cached[0] == "cuda" and cached[1] == "float16"
+                and isinstance(cached[2], str) and cached[2].startswith("decoder-layer-fp32:")):
+            profiles.insert(0, tuple(cached))
+        else:
+            profiles = ordered_profiles(profiles, cached)
     else:
         profiles = profiles[:1]
     last_error = None
@@ -1094,7 +1100,9 @@ def render_with_recovery(job, request, mode, seed, index, total, progress, setti
             load_audio_model(device, precision, progress, profile, model_name)
             duration = render_take(job, request, mode, seed, index, total, progress,
                                    track_name, output_name, metadata_name)
-            if (device == "cuda" and key and profile in ("native", "lyric-tail", "lyric-full")
+            if (device == "cuda" and key
+                    and (profile in ("native", "lyric-tail", "lyric-full")
+                         or profile.startswith("decoder-layer-fp32:"))
                     and audio_handler.musithera_applied_profile == profile):
                 write_profile(key, (device, precision, profile))
             return duration, device, precision, audio_handler.musithera_applied_profile
@@ -1102,7 +1110,10 @@ def render_with_recovery(job, request, mode, seed, index, total, progress, setti
             message = str(exc)
             lowered = message.casefold()
             out_of_memory = "out of memory" in lowered
-            unavailable_guard = "requested lyric precision guard unavailable" in lowered
+            unavailable_guard = (
+                "requested lyric precision guard unavailable" in lowered
+                or "cannot apply selective fp32" in lowered
+            )
             retryable = numerical_failure(message) or out_of_memory or unavailable_guard
             next_position = position + 1
             failed_layer = decoder_layer_index(message)
