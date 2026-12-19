@@ -139,6 +139,8 @@ class ConditioningTests(unittest.TestCase):
             'A heavier bass arrangement retaining the original melody.', target))
         self.assertTrue(self.ns['remix_caption_honors_request'](
             'A heavier bass arrangement retaining the original singing and melody.', target))
+        self.assertFalse(self.ns['remix_caption_honors_request'](
+            'A heavier bass arrangement adding new expressive singing and melody.', target))
 
     def test_explicit_melody_and_structure_preservation_cannot_be_dropped(self):
         target = 'Preserve the original melodies and song structure while adding heavier bass.'

@@ -379,6 +379,8 @@ def remix_caption_honors_request(candidate, target, instrumental=False):
     if style_mentions(target, vocal_terms) and not style_negates(target, vocal_terms):
         if not style_mentions(candidate, vocal_terms) or style_negates(candidate, vocal_terms):
             return False
+    if preserves_concept(target, vocal_terms) and not preserves_concept(candidate, vocal_terms):
+        return False
     return True
 
 def fallback_remix_caption(target):
