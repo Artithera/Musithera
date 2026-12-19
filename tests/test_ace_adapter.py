@@ -352,7 +352,7 @@ class RenderTakeDurationTests(unittest.TestCase):
                 return self
 
             def numpy(self):
-                return object()
+                return types.SimpleNamespace(T=object())
 
         class Truth:
             def all(self):
@@ -391,6 +391,7 @@ class RenderTakeDurationTests(unittest.TestCase):
             status_message='',
         )
         namespace = {
+            'json': json,
             'TASK_INSTRUCTIONS': {'text2music': 'Create music'},
             'GenerationParams': lambda **kwargs: types.SimpleNamespace(**kwargs),
             'GenerationConfig': lambda **kwargs: types.SimpleNamespace(**kwargs),
