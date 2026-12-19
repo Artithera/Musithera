@@ -989,15 +989,17 @@ def render_take(job, request, mode, seed, index, takes, progress, track_name=Non
     except (TypeError, ValueError, OverflowError):
         actual_seed = seed
     metadata_path = job / (metadata_name or f"{index}.json")
+    duration = tensor.shape[-1] / rate
     metadata_path.write_text(json.dumps({
         "seed": actual_seed, "device": audio_device,
         "precision": str(audio_handler.dtype).removeprefix("torch."),
         "stability_profile": audio_handler.musithera_applied_profile,
         "model_name": audio_model_name,
-        "duration": tensor.shape[-1] / rate,
+        "duration": duration,
         "track_name": track_name,
         "caption": request.get("caption", ""),
     }), encoding="utf-8")
+    return duration
 
 
 def render_with_recovery(job, request, mode, seed, index, total, progress, setting,
