@@ -838,8 +838,11 @@ def _clear_cross_attention_cache(past_key_values, layer_indices):
                 return False
     for index in indices:
         if index < len(layers) and layers[index] is not None:
-            layers[index].keys = None
-            layers[index].values = None
+            layer_cache = layers[index]
+            layer_cache.keys = None
+            layer_cache.values = None
+            if hasattr(layer_cache, "is_initialized"):
+                layer_cache.is_initialized = False
         updated[index] = False
     return True
 

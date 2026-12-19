@@ -566,7 +566,7 @@ class MixedDecoderDispatchTests(unittest.TestCase):
         exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), 'exec'), namespace)
         original = [torch.tensor([float(i)]) for i in range(3)]
         layers = [
-            types.SimpleNamespace(keys=value, values=value.clone())
+            types.SimpleNamespace(keys=value, values=value.clone(), is_initialized=True)
             for value in original
         ]
         cache = types.SimpleNamespace(
@@ -577,6 +577,9 @@ class MixedDecoderDispatchTests(unittest.TestCase):
         self.assertIs(layers[0].keys, original[0])
         self.assertIsNone(layers[1].keys)
         self.assertIsNone(layers[2].keys)
+        self.assertFalse(layers[1].is_initialized)
+        self.assertFalse(layers[2].is_initialized)
+        self.assertTrue(layers[0].is_initialized)
         self.assertEqual(cache.is_updated, {0: True, 1: False, 2: False})
 
 
