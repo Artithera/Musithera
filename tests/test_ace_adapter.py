@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1] / 'src' / 'ace.py'
-FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning', '_mentions_any', '_negates_any', 'plan_stem_tracks', 'stem_track_caption', 'lego_instruction', '_seed_for_stem', 'recovery_profiles', 'lyrics_for_stem', 'decoder_layer_index'}
+FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning', '_mentions_any', '_negates_any', 'plan_stem_tracks', 'stem_track_caption', 'lego_instruction', '_seed_for_stem', 'recovery_profiles', 'lyrics_for_stem', 'decoder_layer_index', 'profile_needs_decoder_diagnostics'}
 
 
 class ProgressLoggingTests(unittest.TestCase):
@@ -381,6 +381,13 @@ class ConditioningTests(unittest.TestCase):
         ), 17)
         self.assertEqual(parse('Non-finite tensor at diffusion decoder step'), None)
         self.assertEqual(parse('Non-finite tensor at lyric encoder'), None)
+
+    def test_selective_fp32_retry_keeps_nested_decoder_diagnostics(self):
+        needs_diagnostics = self.ns['profile_needs_decoder_diagnostics']
+        self.assertTrue(needs_diagnostics('lyric-tail'))
+        self.assertTrue(needs_diagnostics('decoder-layer-fp32:20'))
+        self.assertFalse(needs_diagnostics('lyric-full'))
+        self.assertFalse(needs_diagnostics('native'))
 
     def test_instrumental_lyrics_are_cleared_after_shared_validation(self):
         request = self.request('lego', 30)

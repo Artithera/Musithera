@@ -812,6 +812,10 @@ def decoder_layer_index(message):
     return int(match.group(1)) if match else None
 
 
+def profile_needs_decoder_diagnostics(profile):
+    return profile == "lyric-tail" or profile.startswith("decoder-layer-fp32:")
+
+
 def recovery_profiles(device, precision, capability, total_vram, task_type=None):
     if device != "cuda":
         return [(device, precision, "native")]
@@ -1000,7 +1004,10 @@ def load_audio_model(device, precision, progress, profile="native", model_name="
         elif profile != "native":
             raise RuntimeError(f"Unknown numerical stability profile: {profile}")
         if profile != "native":
-            install_finite_boundaries(candidate, decoder_diagnostics=profile == "lyric-tail")
+            install_finite_boundaries(
+                candidate,
+                decoder_diagnostics=profile_needs_decoder_diagnostics(profile),
+            )
         candidate.musithera_applied_profile = applied
         audio_handler = candidate
         audio_device, audio_precision, audio_profile, audio_model_name = device, precision, profile, model_name
