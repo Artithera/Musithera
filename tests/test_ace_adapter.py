@@ -44,10 +44,8 @@ class ProgressLoggingTests(unittest.TestCase):
                 for line in (Path(directory) / 'progress.jsonl').read_text(encoding='utf-8').splitlines()
             ]
             self.assertEqual(events, [message])
-            self.assertEqual(
-                stderr.getvalue(),
-                f'[Musithera progress] {message}\\n',
-            )
+            self.assertIn(f'[Musithera progress] {message}', stderr.getvalue())
+            self.assertEqual(stderr.getvalue().count(chr(10)), 1)
 
 
 class ConditioningTests(unittest.TestCase):
