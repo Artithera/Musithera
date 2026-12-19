@@ -390,7 +390,7 @@ class ConditioningTests(unittest.TestCase):
     def test_only_initial_cuda_attempt_uses_decoder_diagnostics(self):
         needs_diagnostics = self.ns['profile_needs_decoder_diagnostics']
         self.assertTrue(needs_diagnostics('lyric-tail'))
-        self.assertFalse(needs_diagnostics('decoder-tail-cpu-fp32:20'))
+        self.assertFalse(needs_diagnostics('decoder-layer-cpu-fp32:20'))
         self.assertFalse(needs_diagnostics('lyric-full'))
         self.assertFalse(needs_diagnostics('native'))
 
@@ -465,10 +465,10 @@ class DecoderDiagnosticsTests(unittest.TestCase):
         self.assertEqual(len(decoder.output._forward_hooks), 0)
 
 
-class DecoderCpuTailTests(unittest.TestCase):
-    def test_tail_stays_fp32_between_layers_until_final_cuda_boundary(self):
+class DecoderCpuLayerTests(unittest.TestCase):
+    def test_only_failing_layer_uses_cpu_and_tail_stays_fp32(self):
         tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
-        wanted = {'_map_tensors_to_device_dtype', 'install_decoder_cpu_tail'}
+        wanted = {'_map_tensors_to_device_dtype', 'install_decoder_cpu_layer'}
         nodes = [
             node for node in tree.body
             if isinstance(node, ast.FunctionDef) and node.name in wanted
@@ -516,12 +516,8 @@ class DecoderCpuTailTests(unittest.TestCase):
                 super().__init__()
                 self.decoder = Decoder()
 
-        handler = types.SimpleNamespace(
-            model=Model(),
-            device='cpu',
-            dtype=torch.float16,
-        )
-        self.assertTrue(namespace['install_decoder_cpu_tail'](handler, 1))
+        handler = types.SimpleNamespace(model=Model(), device='cpu')
+        self.assertTrue(namespace['install_decoder_cpu_layer'](handler, 1))
 
         decoder = handler.model.decoder
         self.assertEqual(decoder.layers[0].multiplier.dtype, torch.float16)
@@ -530,14 +526,14 @@ class DecoderCpuTailTests(unittest.TestCase):
         self.assertEqual(decoder.norm_out.weight.dtype, torch.float32)
         self.assertEqual(decoder.proj_out.weight.dtype, torch.float32)
 
-        # Layer 1 creates 80,000, outside FP16's finite range. Layer 2 brings
-        # it back to 40,000; the intermediate must therefore remain CPU FP32.
+        # The selected layer produces 80,000, outside FP16's range. The next
+        # layer brings it back to 40,000 without an intermediate FP16 cast.
         result, _cache = decoder(torch.tensor([[40000.0]], dtype=torch.float16))
         self.assertEqual(result.dtype, torch.float16)
         self.assertTrue(torch.isfinite(result).all().item())
         self.assertAlmostEqual(result.item(), 40000.0, delta=64.0)
-        self.assertTrue(namespace['install_decoder_cpu_tail'](handler, 1))
-        self.assertFalse(namespace['install_decoder_cpu_tail'](handler, 2))
+        self.assertTrue(namespace['install_decoder_cpu_layer'](handler, 1))
+        self.assertFalse(namespace['install_decoder_cpu_layer'](handler, 2))
 
 
 class RenderTakeDurationTests(unittest.TestCase):
@@ -720,8 +716,8 @@ class RenderRecoveryTests(unittest.TestCase):
         )
         self.assertEqual(result, (30.0, 'cuda', 'float16', 'native'))
         self.assertEqual(devices, ['cuda', 'cuda'])
-        self.assertEqual(profiles, ['lyric-tail', 'decoder-tail-cpu-fp32:7'])
-        self.assertTrue(any('Loaded decoder-tail-cpu-fp32:7' in message for message in progress))
+        self.assertEqual(profiles, ['lyric-tail', 'decoder-layer-cpu-fp32:7'])
+        self.assertTrue(any('Loaded decoder-layer-cpu-fp32:7' in message for message in progress))
 
     def test_cuda_oom_skips_wider_gpu_retry(self):
         result, devices, _profiles, _log, _progress = self.invoke(
