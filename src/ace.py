@@ -196,8 +196,15 @@ def release_audio(progress=None, strict=False, baseline_bytes=None, label="ACE S
     del current
     reclaim_cuda_memory()
     after = cuda_allocated_bytes()
+    after_free = cuda_free_bytes()
     reclaimed = max(0, before - after) if before is not None and after is not None else 0
-    verified = baseline_bytes is None or after is None or after <= baseline_bytes + 128 * 1024 ** 2
+    if isinstance(baseline_bytes, dict) and after is not None and after_free is not None:
+        verified = (
+            after <= baseline_bytes["allocated"] + 256 * 1024 ** 2
+            and after_free >= baseline_bytes["free"] - 256 * 1024 ** 2
+        )
+    else:
+        verified = baseline_bytes is None or after is None or after <= baseline_bytes + 128 * 1024 ** 2
     if progress is not None:
         progress.set(
             f"{label} unloaded; reclaimed {reclaimed / GIB:.2f} GiB CUDA allocation"
@@ -294,12 +301,12 @@ def ensure_planner(progress):
     global planner, planner_cuda_baseline
     checkpoints = Path(os.environ.get("ACESTEP_CHECKPOINTS_DIR") or Path.cwd() / "checkpoints")
     model_name = "acestep-5Hz-lm-0.6B"
-    if not local_checkpoint_ready(model_name):
-        return False
-
-    # Planning owns the GPU phase: no Turbo or Base audio weights remain resident.
+    # Planning owns the GPU phase even when its checkpoint is missing: clear the
+    # previous phase first, then fail/fallback without leaving stale weights resident.
     release_audio(progress, label="Previous audio model")
     release_planner(progress, strict=True)
+    if not local_checkpoint_ready(model_name):
+        return False
     device = "cuda" if torch.cuda.is_available() else "cpu"
     baseline = (
         {"allocated": cuda_allocated_bytes(), "free": cuda_free_bytes()}
@@ -1879,7 +1886,10 @@ def run_stem_generation(job, request, setting, takes, seed, stem_mode,
         nonlocal guide_paths, guide_durations, guide_baseline
         guide_paths = []
         guide_durations = []
-        guide_baseline = cuda_allocated_bytes() if initial_device == "cuda" else None
+        guide_baseline = (
+            {"allocated": cuda_allocated_bytes(), "free": cuda_free_bytes()}
+            if initial_device == "cuda" else None
+        )
         for take in range(takes):
             guide_started = time.perf_counter()
             guide_path = f"guide-{take}.wav"

@@ -62,7 +62,7 @@ class ConditioningTests(unittest.TestCase):
             (isinstance(node, ast.FunctionDef) and node.name in FUNCTIONS) or
             (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in data for t in node.targets))
         ], type_ignores=[])
-        self.ns = {'re': re, 'math': math, 'planner': object(), 'GIB': 1024 ** 3, 'memory': lambda: (32 * 1024 ** 3, 16 * 1024 ** 3), 'release_planner': lambda: None, 'torch': torch, 'os': __import__('os'), 'Path': Path}
+        self.ns = {'re': re, 'math': math, 'planner': object(), 'GIB': 1024 ** 3, 'memory': lambda: (32 * 1024 ** 3, 16 * 1024 ** 3), 'release_planner': lambda *args, **kwargs: None, 'torch': torch, 'os': __import__('os'), 'Path': Path}
         exec(compile(subset, str(SOURCE), 'exec'), self.ns)
         self.ns['ensure_planner'] = lambda _: True
         self.inference = types.ModuleType('acestep.inference')
