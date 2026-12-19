@@ -1216,14 +1216,16 @@ def run_source_track(job, request, setting, takes, seed, auto_plan, source, prog
         extraction_brief = f"Isolate the {track.replace('_', ' ')} performance as a clean, independent stem with minimal bleed from other instruments."
         request["caption"] = bounded_text(extraction_brief + " " + request.get("caption", ""), 512)
         request["instrumental"] = track not in ("vocals", "backing_vocals")
-        request["lyrics"] = lyrics_for_stem(track, (source or {}).get("lyrics", ""))
+        request["lyrics"] = (source or {}).get("lyrics", "")
     elif mode == "lego":
         original_caption = request.get("caption", "")
         request["global_caption"] = (source or {}).get("caption") or original_caption
         request["caption"] = bounded_text(STEM_ROLES[track] + " " + original_caption, 512)
         request["instrumental"] = track not in ("vocals", "backing_vocals")
-        request["lyrics"] = lyrics_for_stem(track, request.get("lyrics", ""))
     validate_conditioning(request)
+    # Shared validation restores "[Instrumental]" for instrumental requests;
+    # Base/Lego/Extract must receive no lyric text for non-vocal tracks.
+    request["lyrics"] = lyrics_for_stem(track, request["lyrics"])
     request["src_audio"] = str(source_audio)
     request["duration"] = float(request["duration"])
     cuda = torch.cuda.is_available()
