@@ -750,6 +750,7 @@ class RenderRecoveryTests(unittest.TestCase):
             'read_profiles': lambda: {},
             'ordered_profiles': lambda available, _cached, **_kwargs: available,
             'recovery_profiles': lambda *_args, **_kwargs: profiles,
+            'decoder_profile_family': lambda profile: 'mixed-cpu-fp32' if str(profile).startswith('mixed-cpu-fp32') else profile,
             'load_audio_model': lambda device, _precision, progress, profile, _model: (
                 loaded_devices.append(device),
                 loaded_profiles.append(profile),
