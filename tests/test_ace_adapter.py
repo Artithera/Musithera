@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1] / 'src' / 'ace.py'
-FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning', '_mentions_any', '_negates_any', 'plan_stem_tracks', 'stem_track_caption', 'lego_instruction', '_seed_for_stem', 'recovery_profiles', 'lyrics_for_stem'}
+FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning', '_mentions_any', '_negates_any', 'plan_stem_tracks', 'stem_track_caption', 'lego_instruction', '_seed_for_stem', 'recovery_profiles', 'lyrics_for_stem', 'decoder_layer_index'}
 
 
 class ConditioningTests(unittest.TestCase):
@@ -337,6 +337,14 @@ class ConditioningTests(unittest.TestCase):
                     expected,
                 )
 
+    def test_decoder_failure_reports_layer_index(self):
+        parse = self.ns['decoder_layer_index']
+        self.assertEqual(parse(
+            'Non-finite tensor at diffusion decoder.layers.17.self_attn.q_proj (shape=(2, 500, 64))'
+        ), 17)
+        self.assertEqual(parse('Non-finite tensor at diffusion decoder step'), None)
+        self.assertEqual(parse('Non-finite tensor at lyric encoder'), None)
+
     def test_instrumental_lyrics_are_cleared_after_shared_validation(self):
         request = self.request('lego', 30)
         self.ns['validate_conditioning'](request)
@@ -480,6 +488,7 @@ class RenderRecoveryTests(unittest.TestCase):
 
         render_attempts = []
         loaded_devices = []
+        loaded_profiles = []
         progress_messages = []
         stderr = io.StringIO()
 
@@ -494,7 +503,16 @@ class RenderRecoveryTests(unittest.TestCase):
             'read_profiles': lambda: {},
             'ordered_profiles': lambda available, _cached: available,
             'recovery_profiles': lambda *_args: profiles,
-            'load_audio_model': lambda device, *_args: loaded_devices.append(device),
+            'load_audio_model': lambda device, _precision, progress, profile, _model: (
+                loaded_devices.append(device),
+                loaded_profiles.append(profile),
+                progress.set(f"Loaded {profile}"),
+            ),
+            'decoder_layer_index': lambda message: (
+                int(match.group(1)) if (match := re.search(
+                    r"diffusion decoder[.]layers[.](\\d+)", str(message)
+                )) else None
+            ),
             'render_take': render_take,
             'write_profile': lambda *_args: None,
             'release_audio': lambda: None,
@@ -521,10 +539,10 @@ class RenderRecoveryTests(unittest.TestCase):
                 'cuda', 'float16', (6, 1), 8 * 1024 ** 3,
                 'acestep-v15-base', track_name='drums',
             )
-        return result, loaded_devices, stderr.getvalue(), progress_messages
+        return result, loaded_devices, loaded_profiles, stderr.getvalue(), progress_messages
 
     def test_cuda_numerical_failure_logs_traceback_before_cpu_retry(self):
-        result, devices, log, progress = self.invoke(
+        result, devices, _profiles, log, progress = self.invoke(
             [('cuda', 'float16', 'lyric-tail'), ('cpu', 'float32', 'native')],
             'Generation produced NaN or Inf latents',
         )
@@ -534,8 +552,18 @@ class RenderRecoveryTests(unittest.TestCase):
         self.assertIn('RuntimeError: Generation produced NaN or Inf latents', log)
         self.assertTrue(any('NaN or Inf latents' in message for message in progress))
 
+    def test_decoder_nonfinite_retries_the_failing_layer_in_fp32(self):
+        result, devices, profiles, _log, progress = self.invoke(
+            [('cuda', 'float16', 'lyric-tail'), ('cpu', 'float32', 'native')],
+            'Non-finite tensor at diffusion decoder.layers.7.mlp (shape=(2, 500, 64))',
+        )
+        self.assertEqual(result, (30.0, 'cuda', 'float16', 'native'))
+        self.assertEqual(devices, ['cuda', 'cuda'])
+        self.assertEqual(profiles, ['lyric-tail', 'decoder-layer-fp32:7'])
+        self.assertTrue(any('Loaded decoder-layer-fp32:7' in message for message in progress))
+
     def test_cuda_oom_skips_wider_gpu_retry(self):
-        result, devices, _log, _progress = self.invoke(
+        result, devices, _profiles, _log, _progress = self.invoke(
             [
                 ('cuda', 'float16', 'lyric-tail'),
                 ('cuda', 'float16', 'lyric-full'),
