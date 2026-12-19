@@ -8,6 +8,7 @@ use anyhow::{Result, ensure};
 use eframe::egui::{self, Key};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult};
 use std::{
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc,
@@ -120,6 +121,39 @@ pub struct Studio {
     note_start: Option<(u16, u8)>,
     closing: bool,
 }
+fn stem_mix_gain(asset: &Asset, count: usize) -> f32 {
+    let samples = asset.sound.data.iter().flat_map(|frame| frame.iter());
+    let mut energy = 0.0_f64;
+    let mut length = 0usize;
+    for sample in samples {
+        energy += (*sample as f64) * (*sample as f64);
+        length += 1;
+    }
+    let rms = (energy / length.max(1) as f64).sqrt().max(0.0001);
+    let target = 0.16 / (count.max(1) as f64).sqrt();
+    (20.0 * (target / rms).log10()).clamp(-24.0, 9.0) as f32
+}
+
+fn requested_stem_track(query: &str) -> Option<&'static str> {
+    let query = query.to_lowercase();
+    let candidates: &[(&str, &[&str])] = &[
+        ("backing_vocals", &["backing vocals", "background vocals", "harmony vocals", "choir"]),
+        ("vocals", &["vocals", "vocal", "singing", "singer", "lead voice"]),
+        ("drums", &["drums", "drum", "kick", "snare", "hi-hat", "hihat"]),
+        ("bass", &["bass", "sub bass", "808", "low end"]),
+        ("guitar", &["guitar", "guitars"]),
+        ("keyboard", &["keyboard", "piano", "organ", "rhodes"]),
+        ("percussion", &["percussion", "shaker", "tambourine", "conga"]),
+        ("strings", &["strings", "violin", "viola", "cello"]),
+        ("synth", &["synth", "synthesizer", "synthesizers"]),
+        ("brass", &["brass", "trumpet", "trombone", "horns"]),
+        ("woodwinds", &["woodwinds", "flute", "clarinet", "saxophone"]),
+        ("fx", &["sound effects", "sound design", "risers", "impacts", "transitions"]),
+    ];
+    candidates.iter().find(|(_, aliases)| aliases.iter().any(|alias| query.contains(alias)))
+        .map(|(track, _)| *track)
+}
+
 fn compose_recipe(draft: &Recipe, manual: bool) -> Recipe {
     let mut recipe = draft.clone();
     recipe.auto_plan = !manual;
@@ -371,21 +405,22 @@ impl Studio {
             p.recipe.rendered = None;
             p.recipe.request = p.recipe.prompt.clone();
         }
-        let clip = if editor {
-            if p.recipe.mode == "text2music" {
-                None
-            } else {
-                self.clip().cloned()
-            }
+        let mut stem_followup: Option<(String, Recipe, &'static str)> = None;
+        let mut clip = if editor {
+            if p.recipe.mode == "text2music" { None } else { self.clip().cloned() }
         } else {
             p.recipe = compose_recipe(&p.draft, self.create.manual);
             if p.recipe.auto_plan && p.recipe.mode == "text2music" && !p.recipe.prompt.trim().is_empty() {
                 if let Some(parent) = p.recipe.parent.as_ref().and_then(|id| p.assets.iter().find(|a| &a.id == id))
-                    && let Some(previous) = &parent.recipe
+                    && let Some(previous) = parent.recipe.as_ref()
                 {
-                    let prior: String = previous.prompt.chars().take(1600).collect();
-                    let lyrics: String = previous.lyrics.chars().take(800).collect();
-                    p.recipe.prompt = format!("Previous song: {prior}. Previous lyrics: {lyrics}. New request: {}. Preserve the previous musical direction except where the new request changes it.", p.recipe.request);
+                    if let (Some(group), Some(track)) = (previous.stem_group.clone(), requested_stem_track(&p.recipe.request)) {
+                        stem_followup = Some((group, previous.clone(), track));
+                    } else {
+                        let prior: String = previous.prompt.chars().take(1600).collect();
+                        let lyrics: String = previous.lyrics.chars().take(800).collect();
+                        p.recipe.prompt = format!("Previous song: {prior}. Previous lyrics: {lyrics}. New request: {}. Preserve the previous musical direction except where the new request changes it.", p.recipe.request);
+                    }
                 }
             }
             p.region = p.recipe.marked.unwrap_or([0., 10.]);
@@ -405,7 +440,9 @@ impl Studio {
             self.fail("Choose source audio first");
             return;
         }
-        let at = if p.recipe.mode == "text2music" {
+        let at = if stem_followup.is_some() {
+            0.
+        } else if p.recipe.mode == "text2music" {
             self.cursor
         } else {
             clip.as_ref().map_or(0., |c| c.start)
@@ -417,11 +454,47 @@ impl Studio {
             self.create.scroll_to_latest();
             self.save_due = true;
         }
+        let stem_followup_active = stem_followup.is_some();
         self.spawn("Preparing your request", true, false, move |stop, tx| {
-            let assets = engine::generate(&root, &p, clip.as_ref(), precision, &stop, |msg| {
+            if let Some((group, source_recipe, track)) = stem_followup {
+                let mut arrangement = p.clone();
+                let source_meta: Vec<_> = arrangement.assets.iter().map(|asset| {
+                    asset.recipe.as_ref().map(|recipe| (recipe.stem_group.clone(), recipe.stem_track.clone()))
+                }).collect();
+                arrangement.tracks.retain(|lane| lane.clips.iter().any(|clip| {
+                    source_meta.get(clip.asset).and_then(|meta| meta.as_ref()).is_some_and(|(g, existing)| {
+                        g.as_deref() == Some(group.as_str()) && existing.as_deref() != Some(track)
+                    })
+                }));
+                for lane in &mut arrangement.tracks { lane.solo = false; }
+                ensure!(!arrangement.tracks.is_empty(), "The original multitrack arrangement is unavailable");
+                arrangement.master = 0.0;
+                let context_dir = tempfile::tempdir()?;
+                let context_path = context_dir.path().join("stem-arrangement.wav");
+                audio::export(&arrangement, &context_path, None)?;
+                let mut context_asset = Asset::decode(&context_path, Some(source_recipe.clone()))?;
+                context_asset.name = "Stem arrangement context".into();
+                let source_index = p.assets.len();
+                p.assets.push(context_asset);
+                clip = Some(Clip::whole(source_index, p.assets[source_index].duration()));
+                p.recipe.mode = "lego".into();
+                p.recipe.stem_generation = false;
+                p.recipe.stem_track = Some(track.into());
+                p.recipe.prompt = p.recipe.request.clone();
+                p.recipe.instrumental = !matches!(track, "vocals" | "backing_vocals");
+                p.recipe.lyrics = if p.recipe.instrumental { "[Instrumental]".into() } else { source_recipe.lyrics.clone() };
+                p.recipe.input = None;
+            }
+            let mut assets = engine::generate(&root, &p, clip.as_ref(), precision, &stop, |msg| {
                 let _ = tx.send(Event::Progress(msg));
             })?;
-            Ok(if editor {
+            if stem_followup_active {
+                for asset in &mut assets {
+                    if let Some(recipe) = asset.recipe.as_mut() { recipe.input = None; }
+                }
+            }
+            Ok(if editor || p.recipe.stem_generation && p.recipe.mode == "text2music"
+                || matches!(p.recipe.mode.as_str(), "lego" | "extract") {
                 Output::Added(assets, at, true)
             } else {
                 Output::Library(assets, true)
@@ -634,19 +707,53 @@ impl Studio {
             }
             Output::Added(assets, at, takes) => {
                 let first = self.p.tracks.len();
+                let first_asset = self.p.assets.len();
                 let n = assets.len();
+                let mut stem_layers = HashMap::<String, HashSet<String>>::new();
+                for asset in self.p.assets.iter().chain(&assets) {
+                    if let Some(recipe) = asset.recipe.as_ref()
+                        && let (Some(group), Some(track)) = (&recipe.stem_group, &recipe.stem_track)
+                    {
+                        stem_layers.entry(group.clone()).or_default().insert(track.clone());
+                    }
+                }
+                let stem_counts: HashMap<String, usize> = stem_layers.into_iter()
+                    .map(|(group, tracks)| (group, tracks.len())).collect();
+                let has_stems = assets.iter().any(|a| a.recipe.as_ref().is_some_and(|r| r.stem_track.is_some()));
                 for (i, a) in assets.into_iter().enumerate() {
+                    let stem_info = a.recipe.as_ref().and_then(|recipe| {
+                        Some((recipe.stem_group.clone()?, recipe.stem_track.clone()?))
+                    });
+                    let stem = stem_info.is_some();
+                    let stem_take = a.recipe.as_ref().map_or(0, |r| r.stem_take);
+                    let group_count = a.recipe.as_ref().and_then(|r| r.stem_group.as_ref())
+                        .and_then(|group| stem_counts.get(group)).copied().unwrap_or(1);
+                    let gain = stem.then(|| stem_mix_gain(&a, group_count));
+                    if let Some((group, instrument)) = &stem_info {
+                        let replacing: Vec<_> = self.p.tracks.iter().enumerate().filter_map(|(index, lane)| {
+                            lane.clips.iter().any(|clip| self.p.assets.get(clip.asset)
+                                .and_then(|asset| asset.recipe.as_ref())
+                                .is_some_and(|recipe| recipe.stem_group.as_ref() == Some(group)
+                                    && recipe.stem_track.as_ref() == Some(instrument)))
+                                .then_some(index)
+                        }).collect();
+                        for index in replacing { self.p.tracks[index].mute = true; }
+                    }
                     let alternative = a.recipe.as_ref().is_some_and(|r| r.mode != "text2music");
                     let (t, _) = self.p.add(a, at);
-                    self.p.tracks[t].mute = alternative || takes && i > 0;
+                    self.p.tracks[t].mute = if stem { stem_take > 0 } else { alternative || takes && i > 0 };
+                    if let Some(gain) = gain { self.p.tracks[t].volume = gain; }
                 }
                 if n > 0 {
+                    if has_stems { self.p.draft.parent = Some(self.p.assets[first_asset].id.clone()); }
                     self.select((first, 0));
                     if self.playback.is_none() {
                         self.cursor = at;
                         self.view = at
                     }
-                    self.info(if self.p.tracks[first].mute {
+                    self.info(if has_stems {
+                        "Independent instrument stems added to the multitrack arrangement"
+                    } else if self.p.tracks[first].mute {
                         "Alternative added muted. Preview in Library or unmute to mix."
                     } else if takes && n > 1 {
                         "Takes added. Unmute to compare."
@@ -980,6 +1087,26 @@ mod composer_remix_tests {
             assert!(automatic.auto_bpm);
             assert!(!compose_recipe(&draft, true).auto_plan);
         }
+    }
+
+    #[test]
+    fn instrument_followups_route_to_the_requested_stem() {
+        assert_eq!(requested_stem_track("Make the drums punchier"), Some("drums"));
+        assert_eq!(requested_stem_track("Give the bass more weight"), Some("bass"));
+        assert_eq!(requested_stem_track("Add a guitar counter melody"), Some("guitar"));
+        assert_eq!(requested_stem_track("Bring in backing vocals and harmonies"), Some("backing_vocals"));
+        assert_eq!(requested_stem_track("Make the whole arrangement more cinematic"), None);
+    }
+
+    #[test]
+    fn stem_mix_gain_scales_with_the_number_of_layers() -> Result<()> {
+        let asset = Asset::from_frames("Stem".into(), vec![[0.1; 2]; 4800], None)?;
+        let one = stem_mix_gain(&asset, 1);
+        let four = stem_mix_gain(&asset, 4);
+        assert!((-24.0..=9.0).contains(&one));
+        assert!((-24.0..=9.0).contains(&four));
+        assert!(four < one);
+        Ok(())
     }
 
     #[test]

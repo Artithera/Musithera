@@ -65,6 +65,12 @@ impl Studio {
                                     "Generate remix"
                                 } else if self.p.recipe.mode == "extend" {
                                     "Extend audio"
+                                } else if self.p.recipe.mode == "lego" {
+                                    "Generate instrument stem"
+                                } else if self.p.recipe.mode == "extract" {
+                                    "Extract instrument stem"
+                                } else if self.p.recipe.stem_generation {
+                                    "Generate multitrack song"
                                 } else {
                                     "Generate audio"
                                 };
@@ -211,8 +217,13 @@ impl Studio {
                 ("cover", "Remix"),
                 ("repaint", "Repaint"),
                 ("extend", "Extend"),
+                ("lego", "Instrument"),
+                ("extract", "Extract"),
             ] {
                 ui.selectable_value(&mut self.p.recipe.mode, id.into(), name);
+            }
+            if self.p.recipe.mode != "text2music" {
+                self.p.recipe.stem_generation = false;
             }
         });
         if self.p.recipe.mode != "text2music" {
@@ -233,12 +244,35 @@ impl Studio {
             }
         }
         let r = &mut self.p.recipe;
+        if r.mode == "text2music" {
+            ui.checkbox(&mut r.stem_generation, "Generate as independent instrument stems");
+            if r.stem_generation && !engine::base_installed(&self.root) {
+                ui.colored_label(CORAL, "ACE Step Base checkpoint missing. Disable stem generation to use stereo Turbo generation.");
+            }
+        } else if matches!(r.mode.as_str(), "lego" | "extract") {
+            label(ui, "Instrument");
+            egui::ComboBox::from_id_salt("editor-stem-track")
+                .selected_text(r.stem_track.as_deref().unwrap_or(if r.mode == "extract" { "vocals" } else { "drums" }).replace('_', " "))
+                .show_ui(ui, |ui| {
+                    for track in ["vocals", "backing_vocals", "drums", "bass", "guitar", "keyboard",
+                                  "percussion", "strings", "synth", "fx", "brass", "woodwinds"] {
+                        ui.selectable_value(&mut r.stem_track, Some(track.into()), track.replace('_', " "));
+                    }
+                });
+            if !engine::base_installed(&self.root) {
+                ui.colored_label(CORAL, "ACE Step Base checkpoint missing. Lego and Extract require checkpoints/acestep-v15-base.");
+            }
+        }
         section(ui, "Sound description");
         ui.add(
             TextEdit::multiline(&mut r.prompt)
                 .desired_width(f32::INFINITY)
                 .desired_rows(5)
-                .hint_text("Describe the style, instruments, mood and how the music should evolve…")
+                .hint_text(match r.mode.as_str() {
+                    "lego" => "Describe the musical role, performance and sound of this instrument…",
+                    "extract" => "Describe the instrument stem to isolate…",
+                    _ => "Describe the style, instruments, mood and how the music should evolve…",
+                })
                 .margin(10)
                 .char_limit(4000),
         );
@@ -301,6 +335,9 @@ impl Studio {
                     label(ui, "Length");
                     ui.add(Slider::new(&mut r.duration, 10..=240).suffix(" s"));
                     ui.end_row();
+                    label(ui, "Generation");
+                    ui.label(if r.stem_generation { "Independent instrument stems" } else { "Single stereo mix" });
+                    ui.end_row();
                 } else {
                     label(ui, "Similarity");
                     ui.add(Slider::new(&mut r.strength, 0.0..=1.0));
@@ -338,7 +375,10 @@ impl Studio {
                     .range(0..=max_seed)
                     .prefix("Seed  "),
             );
-            ui.add(Slider::new(&mut r.steps, 1..=20).text("Steps"));
+            ui.add(Slider::new(&mut r.steps, 1..=20).text("Guide steps"));
+            if r.stem_generation || matches!(r.mode.as_str(), "lego" | "extract") {
+                ui.add(Slider::new(&mut r.stem_steps, 8..=100).text("Base stem steps"));
+            }
             ui.add(Slider::new(&mut r.shift, 0.5..=5.0).text("Shift"));
         });
     }

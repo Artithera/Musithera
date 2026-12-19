@@ -8,14 +8,14 @@ from pathlib import Path
 from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1] / 'src' / 'ace.py'
-FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning'}
+FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning', '_mentions_any', '_negates_any', 'plan_stem_tracks', 'stem_track_caption', 'lego_instruction', '_seed_for_stem'}
 
 
 class ConditioningTests(unittest.TestCase):
     def setUp(self):
         source = SOURCE.read_text(encoding='utf-8')
         tree = ast.parse(source)
-        data = {'REMIX_CONCEPTS', 'REMIX_GENRES'}
+        data = {'REMIX_CONCEPTS', 'REMIX_GENRES', 'STEM_TRACKS', 'STEM_ALIASES', 'STEM_ROLES'}
         subset = ast.Module(body=[node for node in tree.body if
             (isinstance(node, ast.FunctionDef) and node.name in FUNCTIONS) or
             (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in data for t in node.targets))
@@ -74,6 +74,61 @@ class ConditioningTests(unittest.TestCase):
         self.assertEqual(self.plan(r, 'Create a 3-minute track at 140 BPM in D Major, no vocals'), 'planned')
         self.assertEqual((r['duration'], r['bpm'], r['keyscale']), (180, 140, 'D Major'))
         self.assertTrue(r['instrumental'])
+
+    def test_song_planner_preserves_user_supplied_lyrics(self):
+        r = self.request('text2music', 30)
+        r['instrumental'] = False
+        r['lyrics'] = '[Verse 1]\\nUser supplied lyrics\\n[Chorus]\\nA memorable hook'
+        self.plan(r, 'Create a melodic electronic song with vocals')
+        self.assertEqual(r['lyrics'], '[Verse 1]\\nUser supplied lyrics\\n[Chorus]\\nA memorable hook')
+        self.assertFalse(r['instrumental'])
+
+    def test_song_planner_respects_instrumental_control_and_explicit_vocal_intent(self):
+        calls = []
+        self.inference.create_sample = lambda *args, **kwargs: (
+            calls.append(kwargs.get('instrumental')) or self.result()
+        )
+
+        vocal_request = self.request('text2music', 30)
+        vocal_request['instrumental'] = True
+        self.plan(vocal_request, 'Create an electronic song with lead vocals')
+        self.assertEqual(calls[-1], False)
+        self.assertFalse(vocal_request['instrumental'])
+        self.assertEqual(vocal_request['lyrics'], 'New invented words')
+
+        instrumental_request = self.request('text2music', 30)
+        instrumental_request['instrumental'] = False
+        self.plan(instrumental_request, 'Create an instrumental electronic song')
+        self.assertEqual(calls[-1], True)
+        self.assertTrue(instrumental_request['instrumental'])
+        self.assertEqual(instrumental_request['lyrics'], '[Instrumental]')
+
+        manual_choice = self.request('text2music', 30)
+        manual_choice['instrumental'] = False
+        self.plan(manual_choice, 'Create a melodic electronic song')
+        self.assertEqual(calls[-1], False)
+        self.assertFalse(manual_choice['instrumental'])
+
+    def test_solo_instrument_requests_do_not_receive_automatic_rhythm_stems(self):
+        tracks = self.ns['plan_stem_tracks'](
+            'A delicate solo piano piece in C major', '', True, '[Instrumental]'
+        )
+        self.assertEqual(tracks, ['keyboard'])
+
+    def test_vocal_intent_recognizes_singers_and_percussion_variants(self):
+        intent = self.ns['vocal_intent']
+        self.assertFalse(intent('Create an electronic song with a female singer'))
+        self.assertFalse(intent('Add layered backing vocals'))
+        self.assertTrue(intent('Avoid vocals and singing'))
+        self.assertTrue(intent('Without lead vocals'))
+        self.assertFalse(intent('Add layered backing vocals'))
+        self.assertTrue(intent('Instrumental only, no singer'))
+        tracks = self.ns['plan_stem_tracks'](
+            'Energetic electronic music with percussionny drums and a female singer',
+            '', False, '[Verse] Sing the melody'
+        )
+        self.assertIn('percussion', tracks)
+        self.assertIn('vocals', tracks)
 
     def test_target_direction_and_preservation_requirements_survive(self):
         r = self.request()
@@ -204,6 +259,68 @@ class ConditioningTests(unittest.TestCase):
             validate(self.request('repaint', 601), extension=True)
         with self.assertRaises(ValueError):
             validate(self.request('text2music', 300), extension=True)
+
+    def test_stem_planner_selects_instruments_from_full_musical_direction(self):
+        tracks = self.ns['plan_stem_tracks'](
+            'Grandiose electronic rock with powerful percussion, deep bass, melodic electric guitar, atmospheric synths and dramatic orchestral elements',
+            'Create an instrumental track with all of those elements',
+            True,
+            '[Instrumental]',
+        )
+        self.assertEqual(
+            tracks,
+            ['drums', 'bass', 'guitar', 'percussion', 'strings', 'synth', 'fx', 'brass', 'woodwinds'],
+        )
+
+    def test_stem_planner_respects_negative_instrument_constraints(self):
+        tracks = self.ns['plan_stem_tracks'](
+            'Ambient electronic music with deep bass, no drums and no guitar',
+            'Instrumental only',
+            True,
+            '[Instrumental]',
+        )
+        self.assertIn('bass', tracks)
+        self.assertIn('synth', tracks)
+        self.assertNotIn('drums', tracks)
+        self.assertNotIn('guitar', tracks)
+        self.assertNotIn('vocals', tracks)
+
+    def test_stem_planner_adds_vocals_only_when_requested(self):
+        instrumental = self.ns['plan_stem_tracks'](
+            'Cinematic orchestral rock with guitar and drums', '', True, '[Instrumental]'
+        )
+        vocal = self.ns['plan_stem_tracks'](
+            'Cinematic orchestral rock with lead vocals and backing vocals', '',
+            False, '[Verse] Sing the melody'
+        )
+        self.assertNotIn('vocals', instrumental)
+        self.assertIn('vocals', vocal)
+        self.assertIn('backing_vocals', vocal)
+
+    def test_stem_instructions_are_track_specific_and_validated(self):
+        self.assertEqual(
+            self.ns['lego_instruction']('guitar'),
+            'Generate the GUITAR track based on the audio context:',
+        )
+        self.assertIn('distinct guitar arrangement', self.ns['stem_track_caption']('Rock', 'guitar').lower())
+        with self.assertRaises(ValueError):
+            self.ns['lego_instruction']('../drums')
+
+    def test_stem_seed_derivation_is_stable_and_distinct(self):
+        derive = self.ns['_seed_for_stem']
+        self.assertEqual(derive(42, 0, 1), derive(42, 0, 1))
+        self.assertNotEqual(derive(42, 0, 1), derive(42, 0, 2))
+        self.assertNotEqual(derive(42, 0, 1), derive(42, 1, 1))
+
+    def test_lego_and_extract_accept_full_song_duration(self):
+        validate = self.ns['validate_conditioning']
+        for task in ('lego', 'extract'):
+            request = self.request(task, 300)
+            request['task_type'] = task
+            validate(request)
+            request['duration'] = 600.1
+            with self.subTest(task=task), self.assertRaises(ValueError):
+                validate(request)
 
     def test_invalid_limits(self):
         for key, value in [('caption', 'x' * 513), ('lyrics', 'x' * 4097), ('duration', 601), ('bpm', 301)]:

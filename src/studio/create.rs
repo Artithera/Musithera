@@ -84,6 +84,8 @@ fn mode_name(mode: &str) -> &'static str {
         "cover" => "Remix",
         "repaint" => "Repaint",
         "extend" => "Extend",
+        "lego" => "Generate instrument",
+        "extract" => "Extract stem",
         _ => "New track",
     }
 }
@@ -214,7 +216,10 @@ fn settings(ui: &mut Ui, r: &mut Recipe) {
                 .range(0..=max_seed)
                 .prefix("Seed  "),
         );
-        ui.add(DragValue::new(&mut r.steps).range(1..=20).prefix("Steps  "));
+        ui.add(DragValue::new(&mut r.steps).range(1..=20).prefix("Guide steps  "));
+        if r.stem_generation || matches!(r.mode.as_str(), "lego" | "extract") {
+            ui.add(DragValue::new(&mut r.stem_steps).range(8..=100).prefix("Stem steps  "));
+        }
         ui.add(
             DragValue::new(&mut r.shift)
                 .range(0.5..=5.)
@@ -301,6 +306,7 @@ impl Studio {
     }
     pub(super) fn attach_for_mode(&mut self, index: usize, mode: &'static str) {
         let Some(asset) = self.p.assets.get(index) else { return; };
+        let source_caption = asset.recipe.as_ref().and_then(Recipe::style_caption).map(str::to_owned);
         if mode != "text2music" && let Err(error) = engine::validate_source_duration(mode, asset.duration()) {
             self.fail(error.to_string());
             return;
@@ -308,8 +314,23 @@ impl Studio {
         if mode == "cover" && self.p.draft.mode != "cover" {
             self.p.draft.strength = 0.5;
         }
+        if mode != "text2music" { self.p.draft.stem_generation = false; }
+        if mode == "lego" && self.p.draft.stem_track.is_none() {
+            self.p.draft.stem_track = Some("drums".into());
+        }
+        if mode == "extract" && self.p.draft.stem_track.is_none() {
+            self.p.draft.stem_track = Some("vocals".into());
+        }
         self.p.draft.mode = mode.into();
         self.attach(index);
+        if mode == "lego" {
+            self.p.draft.prompt = source_caption.filter(|caption| !caption.trim().is_empty())
+                .unwrap_or_else(|| "Generate a distinct, musically useful instrument performance that complements the source arrangement and follows its timing, groove, harmony and section changes.".into());
+            self.p.draft.stem_steps = self.p.draft.stem_steps.max(32);
+        } else if mode == "extract" {
+            self.p.draft.prompt = "Extract a clean, isolated instrument performance with minimal bleed from other instruments.".into();
+            self.p.draft.stem_steps = self.p.draft.stem_steps.max(32);
+        }
         if mode == "extend" {
             self.p.draft.duration = 30;
             self.p.draft.extend_beginning = false;
@@ -365,6 +386,7 @@ impl Studio {
             self.p.conversations[index].name = asset.name.clone();
         }
         let a = &self.p.assets[i];
+        let source_recipe = a.recipe.clone();
         let source_was_remix = a.recipe.as_ref().is_some_and(|recipe| recipe.mode == "cover");
         let mut r = a.recipe.clone().unwrap_or_default();
         if let Some(rendered) = r.rendered.take() {
@@ -374,14 +396,18 @@ impl Studio {
         r.random = action != "Reuse";
         self.p.draft = r;
         match action {
-            "Remix" | "Repaint" | "Reference" | "Extend" => {
+            "Remix" | "Repaint" | "Reference" | "Extend" | "Lego" | "Extract" => {
                 self.p.draft.mode = match action {
                     "Remix" => "cover",
                     "Repaint" => "repaint",
                     "Extend" => "extend",
+                    "Lego" => "lego",
+                    "Extract" => "extract",
                     _ => "text2music",
                 }
                 .into();
+                if action == "Lego" { self.p.draft.stem_generation = false; }
+                if action == "Extract" { self.p.draft.stem_generation = false; }
                 if action == "Remix" && !source_was_remix {
                     self.p.draft.strength = 0.5;
                 }
@@ -391,11 +417,27 @@ impl Studio {
         }
         self.create.focus = true;
         self.create.scroll_top = true;
-        self.create.settings = matches!(action, "Reuse" | "Repaint");
+        self.create.settings = matches!(action, "Reuse" | "Repaint" | "Lego" | "Extract");
         self.create.manual = self.create.settings;
         self.p.draft_manual = self.create.manual;
         self.create.advanced_open = self.create.manual;
         self.create.songs = false;
+        if action == "Lego" {
+            self.p.draft.stem_track = Some(self.p.assets[i].recipe.as_ref()
+                .and_then(|r| r.stem_track.clone()).unwrap_or_else(|| "drums".into()));
+            self.p.draft.prompt = "Generate a distinct instrument performance that complements the full arrangement, follows its timing and groove, and remains an independent stem.".into();
+            self.p.draft.stem_steps = self.p.draft.stem_steps.max(32);
+            self.p.draft.instrumental = self.p.draft.stem_track.as_deref() != Some("vocals")
+                && self.p.draft.stem_track.as_deref() != Some("backing_vocals");
+            self.p.draft.lyrics = if self.p.draft.instrumental { "[Instrumental]".into() } else { String::new() };
+        }
+        if action == "Extract" {
+            self.p.draft.stem_track = Some("vocals".into());
+            self.p.draft.prompt = "Extract a clean vocal stem with minimal backing-track bleed.".into();
+            self.p.draft.instrumental = false;
+            self.p.draft.lyrics.clear();
+            self.p.draft.stem_steps = self.p.draft.stem_steps.max(32);
+        }
         if action == "Extend" {
             self.p.draft.duration = 30;
             self.p.draft.extend_beginning = false;
@@ -424,6 +466,39 @@ impl Studio {
             self.p.draft.timesignature.clear();
             self.p.draft.prompt.clear();
             self.p.draft.title.clear();
+        }
+        if matches!(action, "Lego" | "Extract")
+            && let Some(group) = self.p.assets[i].recipe.as_ref().and_then(|r| r.stem_group.clone())
+        {
+            let mut arrangement = self.p.clone();
+            let target_track = if action == "Lego" {
+                self.p.assets[i].recipe.as_ref().and_then(|recipe| recipe.stem_track.clone())
+            } else { None };
+            let asset_groups: Vec<_> = arrangement.assets.iter().map(|asset| {
+                asset.recipe.as_ref().map(|recipe| (recipe.stem_group.clone(), recipe.stem_track.clone()))
+            }).collect();
+            arrangement.tracks.retain(|lane| lane.clips.iter().any(|clip| {
+                asset_groups.get(clip.asset).and_then(Option::as_ref).is_some_and(|(g, track)| {
+                    g.as_deref() == Some(group.as_str())
+                        && target_track.as_deref().is_none_or(|target| track.as_deref() != Some(target))
+                })
+            }));
+            for track in &mut arrangement.tracks { track.solo = false; }
+            arrangement.master = 0.0;
+            if arrangement.tracks.is_empty() {
+                self.fail("The other stems in this arrangement are unavailable");
+                return;
+            }
+            let mode = if action == "Lego" { "lego" } else { "extract" };
+            self.spawn("Preparing the complete stem arrangement as model context", false, false, move |_, _| {
+                let dir = tempfile::tempdir()?;
+                let path = dir.path().join("arrangement.wav");
+                audio::export(&arrangement, &path, None)?;
+                let mut asset = Asset::decode(&path, source_recipe)?;
+                asset.name = "Stem arrangement reference".into();
+                Ok(Output::Attached(asset, mode))
+            });
+            return;
         }
         self.info(if action == "Reuse" {
             "Settings and seed restored"
@@ -831,9 +906,13 @@ impl Studio {
                             }
                         });
                     } else {
-                        let summary = if turn.takes.len() == 1 { "Your song is ready.".to_owned() }
-                            else if turn.takes.is_empty() { "Audio is no longer in this project.".to_owned() }
-                            else { format!("Generated {} takes.", turn.takes.len()) };
+                        let stem_count = turn.takes.iter().filter(|&&index| self.p.assets.get(index)
+                            .and_then(|asset| asset.recipe.as_ref()).is_some_and(|recipe| recipe.stem_track.is_some())).count();
+                        let summary = if stem_count > 0 {
+                            format!("Your multitrack song is ready with {stem_count} independent stems.")
+                        } else if turn.takes.len() == 1 { "Your song is ready.".to_owned() }
+                        else if turn.takes.is_empty() { "Audio is no longer in this project.".to_owned() }
+                        else { format!("Generated {} takes.", turn.takes.len()) };
                         info_card().show(ui, |ui| { ui.add(Label::new(summary).wrap()); });
                         for (j, &i) in turn.takes.iter().enumerate() {
                             if let Some(a) = self.p.assets.get(i) && let Some(recipe) = &a.recipe {
@@ -933,6 +1012,19 @@ impl Studio {
                         }).inner
                     }).inner
                 };
+                if self.p.draft.mode == "text2music" {
+                    ui.horizontal(|ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            ui.checkbox(&mut self.p.draft.stem_generation, "Generate as stems");
+                            if self.p.draft.stem_generation && !engine::base_installed(&self.root) {
+                                ui.colored_label(CORAL, "Base checkpoint missing");
+                            }
+                            if self.p.draft.stem_generation {
+                                ui.label(RichText::new("Independent performances").size(11.).color(DIM));
+                            }
+                        });
+                    });
+                }
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(!busy, |ui| {
                         if self.p.draft.mode != "text2music" { label(ui, mode_name(&self.p.draft.mode)); }
@@ -990,17 +1082,27 @@ impl Studio {
     fn manual_composer(&mut self, ui: &mut Ui) {
         let r = &mut self.p.draft;
         ui.horizontal_wrapped(|ui| {
-            for mode in ["text2music", "cover", "repaint", "extend"] {
+            for mode in ["text2music", "cover", "repaint", "extend", "lego", "extract"] {
                 if pill(ui, mode_name(mode), r.mode == mode) {
-                    if mode == "cover" && r.mode != "cover" {
-                        r.strength = 0.5;
-                    }
+                    if mode == "cover" && r.mode != "cover" { r.strength = 0.5; }
+                    r.stem_generation = mode == "text2music" && r.stem_generation;
                     r.mode = mode.into();
                 }
             }
         });
         ui.add_space(6.);
-        label(ui, if r.mode == "text2music" { "STYLE OF MUSIC" } else { "TRANSFORMATION DESCRIPTION" });
+        if matches!(r.mode.as_str(), "lego" | "extract") {
+            label(ui, "INSTRUMENT");
+            egui::ComboBox::from_id_salt("stem-track-type")
+                .selected_text(r.stem_track.as_deref().unwrap_or("drums").replace('_', " "))
+                .show_ui(ui, |ui| {
+                    for track in ["vocals", "backing_vocals", "drums", "bass", "guitar", "keyboard",
+                                  "percussion", "strings", "synth", "fx", "brass", "woodwinds"] {
+                        ui.selectable_value(&mut r.stem_track, Some(track.into()), track.replace('_', " "));
+                    }
+                });
+        }
+        label(ui, if r.mode == "text2music" { "STYLE OF MUSIC" } else if r.mode == "lego" { "INSTRUMENT PERFORMANCE" } else if r.mode == "extract" { "EXTRACTION" } else { "TRANSFORMATION DESCRIPTION" });
         let response = ui.add(
             TextEdit::multiline(&mut r.prompt)
                 .id_salt("main prompt")
@@ -1010,6 +1112,8 @@ impl Studio {
                     "cover" => "Target genre, instrumentation, arrangement, production, and what to preserve or change…",
                     "repaint" => "Describe the change to the passage…",
                             "extend" => "Describe how the music should continue…",
+                    "lego" => "Describe the instrument's musical role, performance and sound…",
+                    "extract" => "Describe any extraction preferences…",
                     _ => "Genre, instruments, mood, energy…",
                 })
                 .char_limit(4000)
@@ -1034,6 +1138,15 @@ impl Studio {
         label(ui, "TITLE");
         ui.add(TextEdit::singleline(&mut r.title).desired_width(f32::INFINITY)
             .char_limit(80).hint_text("Optional song title"));
+        if r.mode == "text2music" {
+            ui.checkbox(&mut r.stem_generation, "Generate the song as independent instrument stems");
+            if r.stem_generation {
+                ui.add(Label::new(RichText::new("Builds a hidden arrangement guide, then generates each performance independently with ACE Step Base.").size(12.).color(DIM)).wrap());
+                if !engine::base_installed(&self.root) {
+                    ui.colored_label(CORAL, "ACE Step Base is missing. Install checkpoints/acestep-v15-base/model.safetensors to enable stem generation.");
+                }
+            }
+        }
         ui.checkbox(&mut r.instrumental, "Instrumental");
         if !r.instrumental {
             label(ui, "LYRICS");
@@ -1059,11 +1172,14 @@ impl Studio {
             ui.add(Slider::new(&mut r.duration, 10..=240).suffix(" s"));
         }
         ui.horizontal_wrapped(|ui| {
-            label(ui, "TAKES");
+            label(ui, if r.stem_generation && r.mode == "text2music" { "ARRANGEMENTS" } else { "TAKES" });
             for n in 1..=4 {
                 ui.selectable_value(&mut r.takes, n, n.to_string());
             }
         });
+        if r.mode == "text2music" && r.stem_generation {
+            ui.add(Slider::new(&mut r.stem_steps, 8..=100).text("Base stem quality steps"));
+        }
         ui.toggle_value(&mut self.create.settings, "Advanced settings");
         if self.create.settings {
             settings(ui, r);
@@ -1096,11 +1212,11 @@ impl Studio {
                         .corner_radius(8).inner_margin(9).show(ui, |ui| {
                             ui.set_width(250.);
                             if stage == 1 {
-                                for (index, title) in [(2, "Remix"), (3, "Style reference"), (4, "Repaint"), (5, "Extend")] {
+                                for (index, title) in [(2, "Remix"), (3, "Style reference"), (4, "Repaint"), (5, "Extend"), (6, "Generate instrument"), (7, "Extract stem")] {
                                     if ui.add_sized([250.,34.], Button::new(title)).clicked() { stage = index; }
                                 }
                             } else {
-                                let mode = match stage { 2 => "cover", 4 => "repaint", 5 => "extend", _ => "text2music" };
+                                let mode = match stage { 2 => "cover", 4 => "repaint", 5 => "extend", 6 => "lego", 7 => "extract", _ => "text2music" };
                                 ui.horizontal(|ui| {
                                     if ui.small_button("‹").on_hover_text("Back").clicked() { stage = 1; }
                                     ui.label(RichText::new(if mode == "text2music" { "Style reference" } else { mode_name(mode) }).strong());
@@ -1169,7 +1285,7 @@ impl Studio {
         Card::new().fill(WELL).inner_margin(9).corner_radius(8).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                label(ui, if reference { "STYLE REFERENCE" } else if mode == "cover" { "REMIX · FULL SONG" } else if mode == "extend" { "EXTEND SONG" } else { "REPAINT" });
+                label(ui, if reference { "STYLE REFERENCE" } else if mode == "cover" { "REMIX · FULL SONG" } else if mode == "extend" { "EXTEND SONG" } else if mode == "lego" { "GENERATE INSTRUMENT STEM" } else if mode == "extract" { "EXTRACT INSTRUMENT STEM" } else { "REPAINT" });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.small_button("×").on_hover_text("Remove audio attachment").clicked() { removed = true; }
                 });
@@ -1211,6 +1327,25 @@ impl Studio {
                 ui.add(Label::new(RichText::new(error.to_string()).color(CORAL)).wrap());
             } else if mode == "cover" {
                 ui.add(Label::new(RichText::new("The full source recording supplies musical context. Describe the target style, arrangement and production changes, plus any melody, vocals or structure to preserve. The local planner expands your direction into a detailed musical caption and guards against common genre substitutions.").size(12.).color(DIM)).wrap());
+            } else if matches!(mode.as_str(), "lego" | "extract") {
+                ui.add(Label::new(RichText::new(if mode == "lego" {
+                    "Base/Lego generates a new independent performance for the selected instrument, conditioned on the complete source recording."
+                } else {
+                    "Base/Extract isolates the selected instrument from the source recording. Separation quality depends on the original mix."
+                }).size(12.).color(DIM)).wrap());
+                if !engine::base_installed(&self.root) {
+                    ui.colored_label(CORAL, "ACE Step Base is missing. Install checkpoints/acestep-v15-base/model.safetensors.");
+                }
+                let r = &mut self.p.draft;
+                label(ui, "INSTRUMENT");
+                egui::ComboBox::from_id_salt("stem-source-track")
+                    .selected_text(r.stem_track.as_deref().unwrap_or(if mode == "extract" { "vocals" } else { "drums" }).replace('_', " "))
+                    .show_ui(ui, |ui| {
+                        for track in ["vocals", "backing_vocals", "drums", "bass", "guitar", "keyboard",
+                                      "percussion", "strings", "synth", "fx", "brass", "woodwinds"] {
+                            ui.selectable_value(&mut r.stem_track, Some(track.into()), track.replace('_', " "));
+                        }
+                    });
             }
             if mode == "extend" && engine::validate_source_duration(&mode, clip.len).is_ok() {
                 let r = &mut self.p.draft;
@@ -1314,7 +1449,11 @@ impl Studio {
         if generated {
             items.extend(music::song_menu(favorite, editable));
         } else {
-            items.push((Action::Extend, "Extend audio", editable));
+            items.extend([
+                (Action::AddInstrument, "Generate instrument stem", editable),
+                (Action::ExtractInstrument, "Extract instrument stem", editable),
+                (Action::Extend, "Extend audio", editable),
+            ]);
         }
         if editor_library {
             items.extend([
@@ -1350,6 +1489,8 @@ impl Studio {
             Action::Remix => self.reuse(i, "Remix"),
             Action::Repaint => self.reuse(i, "Repaint"),
             Action::Extend => self.reuse(i, "Extend"),
+            Action::AddInstrument => self.reuse(i, "Lego"),
+            Action::ExtractInstrument => self.reuse(i, "Extract"),
             Action::Reuse => self.reuse(i, "Reuse"),
             Action::Reference => self.reuse(i, "Reference"),
             Action::Export => self.download(i),

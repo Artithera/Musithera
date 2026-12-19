@@ -38,13 +38,14 @@ impl Summary {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Action {
-    Play, Seek(f32), Details, Favorite, Reuse, Reference, Remix, Refine, Repaint, Extend, Export,
+    Play, Seek(f32), Details, Favorite, Reuse, Reference, Remix, Refine, Repaint, Extend,
+    AddInstrument, ExtractInstrument, Export,
     OpenEditor, Recall, InsertNew, InsertSelected, Forget,
 }
 
 pub(super) type MenuItem = (Action, &'static str, bool);
 
-pub(super) fn song_menu(favorite: bool, editable: bool) -> [MenuItem; 9] {
+pub(super) fn song_menu(favorite: bool, editable: bool) -> [MenuItem; 11] {
     [
         (Action::Details, "Song details", true),
         (Action::Favorite, if favorite { "Remove favorite" } else { "Add to favorites" }, editable),
@@ -52,6 +53,8 @@ pub(super) fn song_menu(favorite: bool, editable: bool) -> [MenuItem; 9] {
         (Action::Remix, "Remix song", editable),
         (Action::Repaint, "Repaint a passage", editable),
         (Action::Extend, "Extend song", editable),
+        (Action::AddInstrument, "Generate instrument stem", editable),
+        (Action::ExtractInstrument, "Extract instrument stem", editable),
         (Action::Reuse, "Reuse prompt and seed", editable),
         (Action::Reference, "Use as style reference", editable),
         (Action::Export, "Download WAV…", editable),

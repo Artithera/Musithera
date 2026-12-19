@@ -245,6 +245,46 @@ fn create_draft_and_history_survive_session_round_trip() -> Result<()> {
 }
 
 #[test]
+fn legacy_recipes_deserialize_without_stem_metadata() -> Result<()> {
+    let mut value = serde_json::to_value(Recipe::default())?;
+    let object = value.as_object_mut().unwrap();
+    for key in ["stem_generation", "stem_steps", "stem_track", "stem_caption", "stem_group", "stem_take"] {
+        object.remove(key);
+    }
+    let legacy: Recipe = serde_json::from_value(value)?;
+    assert!(!legacy.stem_generation);
+    assert_eq!(legacy.stem_steps, 32);
+    assert_eq!(legacy.stem_track, None);
+    assert!(legacy.stem_group.is_none());
+    Ok(())
+}
+
+#[test]
+fn stem_metadata_survives_project_round_trip() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("Stems.muse");
+    let mut p = Project::default();
+    let recipe = Recipe {
+        stem_generation: true,
+        stem_track: Some("drums".into()),
+        stem_caption: "Independent drum performance".into(),
+        stem_group: Some("group-0001".into()),
+        stem_take: 0,
+        ..Default::default()
+    };
+    let asset = Asset::from_frames("Drums".into(), vec![[0.1; 2]; 4800], Some(recipe))?;
+    p.add(asset, 0.);
+    p.save(&file)?;
+    let loaded = Project::load(&file)?;
+    let stem = loaded.assets[0].recipe.as_ref().unwrap();
+    assert_eq!(stem.stem_track.as_deref(), Some("drums"));
+    assert_eq!(stem.stem_group.as_deref(), Some("group-0001"));
+    assert_eq!(stem.stem_caption, "Independent drum performance");
+    assert!(stem.stem_generation);
+    Ok(())
+}
+
+#[test]
 fn forgetting_audio_preserves_source_dependencies_and_remaps_clips() -> Result<()> {
     let mut p = fixture();
     p.assets.insert(0, Asset::from_frames("Unused".into(), vec![[0.; 2]; 256], None)?);

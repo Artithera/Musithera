@@ -27,6 +27,8 @@ pub struct RenderedSettings {
     pub precision: String,
     #[serde(default)]
     pub stability_profile: String,
+    #[serde(default)]
+    pub model_name: String,
     pub caption_origin: String,
     pub bpm: Option<u32>,
     pub target_duration: f64,
@@ -37,6 +39,18 @@ pub struct RenderedSettings {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Recipe {
     pub mode: String,
+    #[serde(default)]
+    pub stem_generation: bool,
+    #[serde(default = "default_stem_steps")]
+    pub stem_steps: u32,
+    #[serde(default)]
+    pub stem_track: Option<String>,
+    #[serde(default)]
+    pub stem_caption: String,
+    #[serde(default)]
+    pub stem_group: Option<String>,
+    #[serde(default)]
+    pub stem_take: u32,
     pub prompt: String,
     #[serde(default)]
     pub auto_plan: bool,
@@ -71,10 +85,18 @@ pub struct Recipe {
     #[serde(default)]
     pub marked: Option<[f64; 2]>,
 }
+fn default_stem_steps() -> u32 { 32 }
+
 impl Default for Recipe {
     fn default() -> Self {
         Self {
             mode: "text2music".into(),
+            stem_generation: true,
+            stem_steps: default_stem_steps(),
+            stem_track: None,
+            stem_caption: String::new(),
+            stem_group: None,
+            stem_take: 0,
             prompt: String::new(),
             auto_plan: false,
             request: String::new(),
@@ -667,9 +689,14 @@ impl Project {
                     && (1..=4).contains(&r.takes)
                     && (10..=240).contains(&r.duration)
                     && (1..=20).contains(&r.steps)
+                    && (8..=100).contains(&r.stem_steps)
                     && (0.0..=1.).contains(&r.strength)
                     && (0.5..=5.).contains(&r.shift)
-                    && matches!(r.mode.as_str(), "text2music" | "cover" | "repaint" | "extend"),
+                    && matches!(r.mode.as_str(), "text2music" | "cover" | "repaint" | "extend" | "lego" | "extract")
+                    && r.stem_track.as_ref().is_none_or(|track| matches!(track.as_str(),
+                        "vocals" | "backing_vocals" | "drums" | "bass" | "guitar" | "keyboard"
+                        | "percussion" | "strings" | "synth" | "fx" | "brass" | "woodwinds"))
+                    && r.stem_group.as_ref().is_none_or(|group| !group.is_empty() && group.len() <= 64),
                 "Invalid generation settings"
             );
             if let Some(rendered) = &r.rendered {

@@ -4,6 +4,7 @@ STARTED = time.perf_counter()
 
 import gc
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -82,6 +83,7 @@ audio_handler = None
 audio_device = None
 audio_precision = None
 audio_profile = None
+audio_model_name = None
 
 
 def release_planner():
@@ -94,11 +96,12 @@ def release_planner():
 
 
 def release_audio():
-    global audio_handler, audio_device, audio_precision, audio_profile
+    global audio_handler, audio_device, audio_precision, audio_profile, audio_model_name
     audio_handler = None
     audio_device = None
     audio_precision = None
     audio_profile = None
+    audio_model_name = None
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -125,9 +128,9 @@ def explicit_bpm(query):
 
 def vocal_intent(query):
     lower = query.lower()
-    if re.search(r"\b(no|without|remove)\s+(?:all\s+)?(?:vocals?|singing|lyrics)\b|\binstrumental\s+only\b", lower):
+    if re.search(r"\b(?:no|without|remove|avoid|exclude|omit)\s+(?:(?:all|any|lead|backing|layered|male|female|new|added|additional)\s+)*(?:vocals?|singing|lyrics|singers?|voices?)\b|\b(?:vocal[- ]free|instrumental\s+only)\b", lower):
         return True
-    if re.search(r"\b(?:add|with|include|retain|preserve|keep)\s+(?:(?:male|female|original|the|existing|new)\s+)*(?:vocals?|singing|lyrics)\b|\bvocal(?:ist|s)\b", lower):
+    if re.search(r"\b(?:add|with|include|retain|preserve|keep)\s+(?:(?:male|female|original|the|existing|new|lead|backing|layered|harmony|background)\s+)*(?:vocals?|singing|lyrics|singers?|voices?)\b|\b(?:vocal(?:ist|s)?|singers?|singing|voices?)\b", lower):
         return False
     return True if re.search(r"\binstrumental\b", lower) else None
 
@@ -427,12 +430,15 @@ def plan_song(request, user_query, source, progress):
     try:
         if mode == "text2music":
             progress.set("Planning musical description, lyrics, tempo and duration")
-            instrumental = vocal_intent(query) is True
+            vocal_request = vocal_intent(query)
+            instrumental = bool(request.get("instrumental")) if vocal_request is None else vocal_request
             result = create_sample(planner, request["caption"], instrumental=instrumental)
             if not result.success or not (result.caption or "").strip():
                 raise RuntimeError(result.error or result.status_message or "Song planning returned no caption")
-            lyrics = result.lyrics or ""
-            instrumental = instrumental or result.instrumental or not lyrics.strip() or lyrics.strip().lower() == "[instrumental]"
+            supplied_lyrics = str(request.get("lyrics") or "").strip()
+            lyrics = supplied_lyrics if supplied_lyrics and supplied_lyrics.lower() != "[instrumental]" else (result.lyrics or "")
+            if not instrumental and (not lyrics.strip() or lyrics.strip().lower() == "[instrumental]"):
+                raise RuntimeError("The local planner returned no lyrics for a vocal song. Retry the request or provide lyrics manually.")
             request.update(
                 caption=bounded_text(result.caption, 512),
                 lyrics="[Instrumental]" if instrumental else bounded_text(lyrics, 4096),
@@ -485,6 +491,134 @@ def plan_song(request, user_query, source, progress):
             release_planner()
 
 
+STEM_TRACKS = (
+    "vocals", "backing_vocals", "drums", "bass", "guitar", "keyboard",
+    "percussion", "strings", "synth", "fx", "brass", "woodwinds",
+)
+
+STEM_ALIASES = {
+    "vocals": ("vocals", "lead vocal", "lead vocals", "singing", "singer", "voice"),
+    "backing_vocals": ("backing vocals", "background vocals", "harmony vocals", "choir", "chorus vocals"),
+    "drums": ("drums", "drum kit", "drumkit", "kick", "snare", "hi-hats", "hi hats"),
+    "bass": ("bass", "sub bass", "sub-bass", "808", "bassline", "low end"),
+    "guitar": ("guitar", "guitars", "electric guitar", "acoustic guitar", "lead guitar", "rhythm guitar"),
+    "keyboard": ("keyboard", "keyboards", "piano", "pianos", "electric piano", "rhodes", "organ"),
+    "percussion": ("percussion", "percussionny", "percussiony", "timpani", "cymbals", "shaker", "tambourine", "conga", "bongo"),
+    "strings": ("strings", "string section", "violin", "viola", "cello", "orchestral strings"),
+    "synth": ("synth", "synths", "synthesizer", "synthesizers", "synthesised", "synthesized"),
+    "fx": ("sound effects", "fx", "risers", "impacts", "transitions", "textures", "sound design"),
+    "brass": ("brass", "trumpet", "trombone", "french horn", "horn section"),
+    "woodwinds": ("woodwinds", "woodwind", "flute", "clarinet", "oboe", "saxophone", "sax"),
+}
+
+STEM_ROLES = {
+    "vocals": "Perform the lead vocal line with clear phrasing, expressive dynamics and natural breaths. Follow the supplied lyrics and the source song's phrasing and section changes.",
+    "backing_vocals": "Perform supportive backing vocals and harmonies that complement, rather than duplicate, the lead vocal. Follow the source phrasing and section changes.",
+    "drums": "Perform a complete, tightly controlled drum kit part. Lock the kick and snare to the source groove, use purposeful hi-hat detail and musical fills, and follow every section change.",
+    "bass": "Perform a distinct, melodic bass part locked to the source groove and harmony. Support the kick without masking it, and vary the line meaningfully across sections.",
+    "guitar": "Perform a distinct guitar arrangement that supports the song's harmony and melody. Use the requested guitar character, articulate the part clearly, and follow the source's dynamics and section changes.",
+    "keyboard": "Perform a harmonically useful keyboard part with clear voicing and voice leading. Support the arrangement without competing with the lead melody.",
+    "percussion": "Perform an independent percussion part with complementary rhythmic detail, accents and transitions. Do not simply duplicate the main drum kit.",
+    "strings": "Perform an expressive string arrangement with coherent voicing, melodic movement and section-aware dynamics. Build intensity where the source arrangement builds.",
+    "synth": "Perform a coherent synthesizer part with a distinct musical role, intentional sound design and evolving movement that follows the source arrangement.",
+    "fx": "Perform musical sound-design elements, transitions and impacts that reinforce the existing arrangement without obscuring its rhythm or melody.",
+    "brass": "Perform a coherent brass arrangement with musical voicing, accents and phrase-aware dynamics that complement the harmony.",
+    "woodwinds": "Perform a coherent woodwind arrangement with expressive phrasing, melodic counterlines and dynamics that complement the source.",
+}
+
+
+def _mentions_any(text, aliases):
+    normalized = " " + re.sub(r"[^a-z0-9+#]+", " ", str(text or "").casefold()).strip() + " "
+    return any(" " + re.sub(r"[^a-z0-9+#]+", " ", alias.casefold()).strip() + " " in normalized
+               for alias in aliases)
+
+
+def _negates_any(text, aliases):
+    normalized = str(text or "").casefold()
+    for alias in aliases:
+        escaped = re.escape(alias.casefold()).replace(r"\ ", r"[\s-]+")
+        if re.search(r"\b(?:no|without|exclude|avoid|omit|remove|free of|lacking)\s+(?:(?:any|the|added|new|additional)\s+)*" + escaped + r"\b", normalized):
+            return True
+    return False
+
+
+def plan_stem_tracks(caption, user_query, instrumental, lyrics):
+    text = " ".join((str(caption or ""), str(user_query or "")))
+    lower = text.casefold()
+    selected = {
+        name for name, aliases in STEM_ALIASES.items()
+        if _mentions_any(text, aliases) and not _negates_any(text, aliases)
+    }
+
+    # Genre priors supply a coherent ensemble only when the prompt does
+    # not already define the instrumentation. Explicit track mentions and
+    # exclusions always win over these defaults.
+    genre_defaults = set()
+    if any(word in lower for word in ("techno", "house", "trance", "dubstep", "electronic", "edm", "synthwave", "drum and bass")):
+        genre_defaults.update(("drums", "bass", "synth", "fx"))
+    if any(word in lower for word in ("rock", "metal", "punk", "grunge", "indie rock")):
+        genre_defaults.update(("drums", "bass", "guitar"))
+    if any(word in lower for word in ("jazz", "funk", "soul", "r&b", "hip hop", "hip-hop", "trap", "drill")):
+        genre_defaults.update(("drums", "bass", "keyboard", "guitar"))
+    if any(word in lower for word in ("folk", "country", "bluegrass", "acoustic folk", "acoustic rock")):
+        genre_defaults.update(("guitar", "bass", "strings", "drums"))
+    if any(word in lower for word in ("orchestral", "symphonic", "classical", "cinematic score")):
+        genre_defaults.update(("strings", "brass", "woodwinds", "percussion"))
+    if any(word in lower for word in ("pop", "dance", "disco")):
+        genre_defaults.update(("drums", "bass", "keyboard", "synth"))
+    if any(word in lower for word in ("reggae", "dancehall", "afrobeat", "afro house")):
+        genre_defaults.update(("drums", "bass", "guitar", "percussion", "keyboard"))
+    if any(word in lower for word in ("ambient", "drone", "soundscape")):
+        genre_defaults.update(("keyboard", "synth", "strings", "fx"))
+        if not any(word in lower for word in ("beat", "drum", "percussion", "rhythm section")):
+            genre_defaults.discard("drums")
+    if re.search(r"\bsolo\b", lower) and selected:
+        genre_defaults.clear()
+    if not genre_defaults and not selected:
+        genre_defaults.update(("drums", "bass", "guitar", "keyboard", "synth"))
+    for track in genre_defaults:
+        if not _negates_any(text, STEM_ALIASES[track]):
+            selected.add(track)
+    if instrumental or not str(lyrics or "").strip() or str(lyrics).strip().lower() == "[instrumental]":
+        selected.discard("vocals")
+        selected.discard("backing_vocals")
+    else:
+        if not _negates_any(text, STEM_ALIASES["vocals"]):
+            selected.add("vocals")
+        if (_mentions_any(text, STEM_ALIASES["backing_vocals"])
+                or any(word in lower for word in ("gospel", "choir", "harmonized vocals", "layered vocals"))):
+            if not _negates_any(text, STEM_ALIASES["backing_vocals"]):
+                selected.add("backing_vocals")
+
+
+    if "orchestral" in lower or "symphonic" in lower:
+        for track in ("strings", "brass"):
+            if not _negates_any(text, STEM_ALIASES[track]):
+                selected.add(track)
+    if not selected:
+        selected.update(("keyboard", "strings"))
+    return [name for name in STEM_TRACKS if name in selected]
+
+
+def stem_track_caption(global_caption, track):
+    return bounded_text(
+        STEM_ROLES[track]
+        + " Keep the performance musically coherent with the full song description and supplied audio context. "
+        + "Generate this instrument part as an independent stem, with no unrelated instruments.",
+        512,
+    )
+
+
+def lego_instruction(track):
+    if track not in STEM_TRACKS:
+        raise ValueError(f"Unsupported instrument track: {track}")
+    return f"Generate the {track.upper()} track based on the audio context:"
+
+
+def _seed_for_stem(seed, take, track_index):
+    return (int(seed) + take * 257 + track_index * 17) % 2147483647
+
+
 def valid_bpm(value):
     try:
         bpm = int(value)
@@ -507,7 +641,7 @@ def validate_conditioning(request, extension=False):
     request.update(caption=caption, lyrics=lyrics)
     if request["bpm"] is not None and valid_bpm(request["bpm"]) is None:
         raise ValueError("Tempo must be between 30 and 300 BPM")
-    maximum = 600 if request["task_type"] == "cover" or (extension and request["task_type"] == "repaint") else 240
+    maximum = 600 if request["task_type"] in ("cover", "lego", "extract") or (extension and request["task_type"] == "repaint") else 240
     if not 10 <= request["duration"] <= maximum:
         raise ValueError(f"Invalid target duration for {request['task_type']}")
     for key in ("keyscale", "timesignature", "vocal_language"):
@@ -610,9 +744,11 @@ def install_finite_boundaries(handler):
             module.register_forward_hook(hook(stage))
 
 
-def recovery_profiles(device, precision, capability, total_vram):
+def recovery_profiles(device, precision, capability, total_vram, task_type=None):
     if device != "cuda":
         return [(device, precision, "native")]
+    if task_type in ("lego", "extract", "complete"):
+        return [(device, precision, "native"), ("cpu", "float32", "native")] if device == "cuda" else [(device, precision, "native")]
     legacy = capability is not None and capability[0] < 8 and precision == "float16"
     if legacy:
         # The first attempt is already guarded. The wider encoder-only
@@ -625,19 +761,19 @@ def recovery_profiles(device, precision, capability, total_vram):
     return [(device, precision, "native"), *second, ("cpu", "float32", "native")]
 
 
-def profile_key(request, capability, total_vram):
+def profile_key(request, capability, total_vram, model_name="acestep-v15-turbo"):
     # Scope learned GPU choices to the runtime, checkpoints and similar work.
     # Store only a hash, not user captions or lyrics. Cache misses are harmless.
     try:
         root = Path(os.environ.get("ACESTEP_CHECKPOINTS_DIR") or Path.cwd() / "checkpoints")
         files = []
-        for component in ("acestep-v15-turbo", "Qwen3-Embedding-0.6B", "vae"):
+        for component in (model_name, "Qwen3-Embedding-0.6B", "vae"):
             for file in sorted((root / component).iterdir()):
                 if file.is_file() and file.suffix in (".json", ".safetensors", ".pt", ".py", ".bin"):
                     st = file.stat()
                     files.append((component, file.name, st.st_size, st.st_mtime_ns))
         gpu = torch.cuda.get_device_properties(torch.cuda.current_device())
-        identity = [4, str(root.resolve()), files, sys.version, str(torch.__version__), str(torch.version.cuda),
+        identity = [5, model_name, str(root.resolve()), files, sys.version, str(torch.__version__), str(torch.version.cuda),
                     os.environ.get("ACESTEP_VAE_CHECKPOINT"),
                     gpu.name, capability, total_vram, request["task_type"],
                     math.ceil(request["duration"] / 30), math.ceil(len(request["lyrics"]) / 128),
@@ -730,15 +866,15 @@ def numerical_failure(message):
             or "non-finite audio" in text or "non-finite latent" in text)
 
 
-def load_audio_model(device, precision, progress, profile="native"):
-    global audio_handler, audio_device, audio_precision, audio_profile
-    if audio_handler is not None and (audio_device, audio_precision, audio_profile) != (device, precision, profile):
+def load_audio_model(device, precision, progress, profile="native", model_name="acestep-v15-turbo"):
+    global audio_handler, audio_device, audio_precision, audio_profile, audio_model_name
+    if audio_handler is not None and (audio_device, audio_precision, audio_profile, audio_model_name) != (device, precision, profile, model_name):
         progress.set("Releasing previous inference configuration")
         release_audio()
     if audio_handler is not None:
         progress.set("Reusing warm ACE Step audio model")
         return
-    if planner is not None and (device == "cpu" or profile != "native" or memory()[1] < 6 * GIB):
+    if planner is not None and (model_name != "acestep-v15-turbo" or device == "cpu" or profile != "native" or memory()[1] < 6 * GIB):
         progress.set("Releasing planner before loading audio model")
         release_planner()
     progress.set(f"Loading ACE Step audio model: {device.upper()} {precision.upper()}")
@@ -753,7 +889,7 @@ def load_audio_model(device, precision, progress, profile="native"):
         candidate = PrecisionHandler(precision)
         status, ready = candidate.initialize_service(
             project_root=os.getcwd(),
-            config_path="acestep-v15-turbo",
+            config_path=model_name,
             device=device,
             offload_to_cpu=device == "cuda",
             offload_dit_to_cpu=device == "cuda",
@@ -784,7 +920,7 @@ def load_audio_model(device, precision, progress, profile="native"):
             install_finite_boundaries(candidate)
         candidate.musithera_applied_profile = applied
         audio_handler = candidate
-        audio_device, audio_precision, audio_profile = device, precision, profile
+        audio_device, audio_precision, audio_profile, audio_model_name = device, precision, profile, model_name
         progress.set(f"Initialized {device.upper()} inference with {actual.upper()} weights")
     finally:
         if previous is None:
@@ -793,12 +929,19 @@ def load_audio_model(device, precision, progress, profile="native"):
             os.environ["ACESTEP_DTYPE"] = previous
 
 
-def render_take(job, request, mode, seed, index, takes, progress):
+def render_take(job, request, mode, seed, index, takes, progress, track_name=None,
+                output_name=None, metadata_name=None):
     progress.set(f"Rendering take {index + 1} of {takes}")
+    instruction = TASK_INSTRUCTIONS[mode]
+    if mode in ("lego", "extract"):
+        instruction = instruction.format(TRACK_NAME=track_name.upper())
+    parameters = dict(request)
+    if mode == "lego" and "global_caption" not in inspect.signature(GenerationParams).parameters:
+        raise RuntimeError("The installed ACE Step runtime does not expose global_caption for Lego.")
     params = GenerationParams(
-        **request,
+        **parameters,
         seed=seed,
-        instruction=TASK_INSTRUCTIONS[mode],
+        instruction=instruction,
         thinking=False,
         use_cot_metas=False,
         use_cot_caption=False,
@@ -836,7 +979,8 @@ def render_take(job, request, mode, seed, index, takes, progress):
     if torch.max(torch.abs(tensor)).item() <= 0.0001:
         raise RuntimeError("ACE Step returned silent or near-silent audio")
     progress.set(f"Saving rendered take {index + 1} of {takes}")
-    soundfile.write(str(job / f"{index}.wav"), tensor.numpy().T, rate, subtype="PCM_24")
+    audio_path = job / (output_name or f"{index}.wav")
+    soundfile.write(str(audio_path), tensor.numpy().T, rate, subtype="PCM_24")
     actual_seed = audio.get("params", {}).get("seed")
     try:
         actual_seed = int(actual_seed)
@@ -844,11 +988,251 @@ def render_take(job, request, mode, seed, index, takes, progress):
             raise ValueError("Seed out of range")
     except (TypeError, ValueError, OverflowError):
         actual_seed = seed
-    (job / f"{index}.json").write_text(json.dumps({
+    metadata_path = job / (metadata_name or f"{index}.json")
+    metadata_path.write_text(json.dumps({
         "seed": actual_seed, "device": audio_device,
         "precision": str(audio_handler.dtype).removeprefix("torch."),
         "stability_profile": audio_handler.musithera_applied_profile,
+        "model_name": audio_model_name,
+        "duration": tensor.shape[-1] / rate,
+        "track_name": track_name,
+        "caption": request.get("caption", ""),
     }), encoding="utf-8")
+
+
+def render_with_recovery(job, request, mode, seed, index, total, progress, setting,
+                         initial_device, initial_precision, capability, total_vram,
+                         model_name, track_name=None, output_name=None, metadata_name=None):
+    profiles = recovery_profiles(initial_device, initial_precision, capability, total_vram, mode)
+    key = profile_key(request, capability, total_vram, model_name) if setting == "auto" and initial_device == "cuda" else None
+    if setting == "auto":
+        profiles = ordered_profiles(profiles, read_profiles().get(key))
+    else:
+        profiles = profiles[:1]
+    last_error = None
+    for position, (device, precision, profile) in enumerate(profiles):
+        try:
+            load_audio_model(device, precision, progress, profile, model_name)
+            duration = render_take(job, request, mode, seed, index, total, progress,
+                                   track_name, output_name, metadata_name)
+            if device == "cuda" and key and audio_handler.musithera_applied_profile == profile:
+                write_profile(key, (device, precision, profile))
+            return duration, device, precision, audio_handler.musithera_applied_profile
+        except Exception as exc:
+            message = str(exc)
+            retryable = numerical_failure(message) or "out of memory" in message.casefold()
+            if setting != "auto" or not retryable or position + 1 >= len(profiles):
+                if key and retryable:
+                    write_profile(key, None)
+                raise
+            last_error = message
+            progress.set(f"{model_name} {profile} failed; releasing model before retry")
+            if key:
+                write_profile(key, None)
+            release_audio()
+            next_device, next_precision, next_profile = profiles[position + 1]
+            progress.set(f"Retrying the same audio task on {next_device.upper()} {next_precision.upper()}")
+    raise RuntimeError(last_error or f"Could not initialize {model_name}")
+
+
+def run_stem_generation(job, request, setting, takes, seed, stem_steps,
+                        auto_plan, user_query, source, progress):
+    if request.get("task_type") != "text2music":
+        raise ValueError("Automatic stem generation is currently for new compositions. Use the dedicated source-edit tasks for existing audio.")
+    if not (Path.cwd() / "checkpoints" / "acestep-v15-base" / "model.safetensors").is_file():
+        raise RuntimeError("Stem-native music generation requires the ACE Step 1.5 Base checkpoint at checkpoints/acestep-v15-base/model.safetensors. Existing single-mix generation remains available when stem generation is disabled.")
+    if "global_caption" not in inspect.signature(GenerationParams).parameters:
+        raise RuntimeError("This ACE Step installation lacks global_caption support for synchronized Lego stem generation. Update the local ACE Step 1.5 runtime.")
+    origin = plan_song(request, user_query, source, progress) if auto_plan else "manual"
+    validate_conditioning(request)
+    if (job / "reference.wav").is_file():
+        request["reference_audio"] = str(job / "reference.wav")
+    tracks = plan_stem_tracks(request["caption"], user_query, request["instrumental"], request["lyrics"])
+    global_caption = bounded_text(
+        "User direction: " + bounded_text(user_query, 180) + ". Composition: " + request["caption"],
+        512,
+    )
+    if not tracks:
+        raise RuntimeError("The composition planner did not identify any instruments to generate.")
+    duration = float(request["duration"])
+    if duration * len(tracks) * takes > 3600:
+        raise ValueError(
+            f"This composition requires {len(tracks)} stems x {takes} takes x {duration:.0f} seconds, "
+            "which exceeds Musithera's one-hour project media limit. Reduce the duration or number of takes."
+        )
+
+    cuda = torch.cuda.is_available()
+    capability = torch.cuda.get_device_capability() if cuda else None
+    initial_device, initial_precision = select_precision(setting, cuda, capability)
+    total_vram = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory if initial_device == "cuda" else 0
+    if initial_device == "cuda":
+        progress.set(f"CUDA compute capability {capability[0]}.{capability[1]}")
+
+    guide_paths = []
+    guide_durations = []
+    progress.set("Generating shared arrangement guides")
+    guide_request = dict(request)
+    guide_request["task_type"] = "text2music"
+    guide_request.pop("global_caption", None)
+    for take in range(takes):
+        guide_path = f"guide-{take}.wav"
+        metadata_path = f"guide-{take}.json"
+        guide_seed = _seed_for_stem(seed, take, 0)
+        guide_duration, _, _, _ = render_with_recovery(
+            job, guide_request, "text2music", guide_seed, take, takes, progress,
+            setting, initial_device, initial_precision, capability, total_vram,
+            "acestep-v15-turbo", output_name=guide_path, metadata_name=metadata_path,
+        )
+        if abs(guide_duration - duration) > max(2.0, duration * 0.08):
+            raise RuntimeError(
+                f"The arrangement guide rendered {guide_duration:.1f}s instead of the requested {duration:.1f}s. "
+                "The guide was rejected rather than generating stems from a truncated composition."
+            )
+        guide_paths.append(job / guide_path)
+        guide_durations.append(guide_duration)
+
+    group_ids = [
+        hashlib.sha256(path.read_bytes()).hexdigest()[:20]
+        for path in guide_paths
+    ]
+    output_index = 0
+    total_stems = len(tracks) * takes
+    for take, guide_path in enumerate(guide_paths):
+        expected_duration = guide_durations[take]
+        for track_index, track in enumerate(tracks):
+            progress.set(f"Generating {track.replace('_', ' ')} stem {track_index + 1} of {len(tracks)} · take {take + 1} of {takes}")
+            vocal_track = track in ("vocals", "backing_vocals")
+            stem_request = dict(request)
+            # The hidden guide already carries any style-reference influence;
+            # Lego should condition only on this shared guide and the song caption.
+            stem_request.pop("reference_audio", None)
+            stem_request.update(
+                task_type="lego",
+                src_audio=str(guide_path),
+                caption=stem_track_caption(request["caption"], track),
+                global_caption=global_caption,
+                lyrics=request["lyrics"] if vocal_track else "[Instrumental]",
+                instrumental=not vocal_track,
+                vocal_language=request.get("vocal_language", "unknown") if vocal_track else "unknown",
+                duration=expected_duration,
+                inference_steps=stem_steps,
+                shift=3.0,
+                repainting_start=0.0,
+                repainting_end=-1.0,
+                audio_cover_strength=1.0,
+            )
+            stem_seed = _seed_for_stem(seed, take, track_index + 1)
+            audio_name = f"{output_index}.wav"
+            metadata_name = f"{output_index}.json"
+            rendered_duration, device, precision, profile = render_with_recovery(
+                job, stem_request, "lego", stem_seed, output_index, total_stems, progress,
+                setting, initial_device, initial_precision, capability, total_vram,
+                "acestep-v15-base", track_name=track, output_name=audio_name,
+                metadata_name=metadata_name,
+            )
+            if abs(rendered_duration - expected_duration) > 0.5:
+                raise RuntimeError(
+                    f"ACE Step generated a {track} stem of {rendered_duration:.1f}s for a "
+                    f"{expected_duration:.1f}s guide. The incomplete stem set was rejected."
+                )
+            sidecar = job / metadata_name
+            metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+            metadata.update(
+                stem_track=track,
+                stem_group=group_ids[take],
+                stem_take=take,
+                source_duration=expected_duration,
+                track_caption=stem_request["caption"],
+                model_name="acestep-v15-base",
+                precision=precision,
+                stability_profile=profile,
+                device=device,
+            )
+            sidecar.write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
+            output_index += 1
+
+    (job / "plan.json").write_text(json.dumps({
+        **request,
+        "caption_origin": origin,
+        "device": initial_device,
+        "duration": guide_durations[0],
+        "stem_generation": True,
+        "stem_tracks": tracks,
+        "stem_count": output_index,
+        "stem_groups": group_ids,
+        "stem_steps": stem_steps,
+        "guide_model": "acestep-v15-turbo",
+        "stem_model": "acestep-v15-base",
+    }, ensure_ascii=False), encoding="utf-8")
+    progress.set(f"Generated {total_stems} independent instrument stems")
+
+
+def run_source_track(job, request, setting, takes, seed, auto_plan, source, progress):
+    mode = request["task_type"]
+    track = str(request.pop("track_name", "drums" if mode == "lego" else "vocals")).lower()
+    if track not in STEM_TRACKS:
+        raise ValueError(f"Unsupported instrument track: {track}")
+    base_checkpoint = Path.cwd() / "checkpoints" / "acestep-v15-base"
+    if not (base_checkpoint / "model.safetensors").is_file() or not (base_checkpoint / "config.json").is_file():
+        raise RuntimeError(f"{mode.title()} requires the ACE Step 1.5 Base checkpoint at checkpoints/acestep-v15-base/")
+    source_audio = job / "source.wav"
+    if not source_audio.is_file():
+        raise ValueError("Select a source recording before generating an instrument track.")
+    if mode == "lego" and "global_caption" not in inspect.signature(GenerationParams).parameters:
+        raise RuntimeError("This ACE Step installation lacks global_caption support for Lego stem conditioning. Update the local ACE Step 1.5 runtime.")
+    if mode == "extract":
+        extraction_brief = f"Isolate the {track.replace('_', ' ')} performance as a clean, independent stem with minimal bleed from other instruments."
+        request["caption"] = bounded_text(extraction_brief + " " + request.get("caption", ""), 512)
+        request["instrumental"] = track not in ("vocals", "backing_vocals")
+        request["lyrics"] = (source or {}).get("lyrics", "") if not request["instrumental"] else "[Instrumental]"
+    elif mode == "lego":
+        original_caption = request.get("caption", "")
+        request["global_caption"] = (source or {}).get("caption") or original_caption
+        request["caption"] = bounded_text(STEM_ROLES[track] + " " + original_caption, 512)
+        request["instrumental"] = track not in ("vocals", "backing_vocals")
+        if request["instrumental"]:
+            request["lyrics"] = "[Instrumental]"
+    validate_conditioning(request)
+    request["src_audio"] = str(source_audio)
+    request["duration"] = float(request["duration"])
+    cuda = torch.cuda.is_available()
+    capability = torch.cuda.get_device_capability() if cuda else None
+    device, precision = select_precision(setting, cuda, capability)
+    total_vram = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory if device == "cuda" else 0
+    caption_origin = "manual" if not auto_plan else "request_target"
+    request["inference_steps"] = max(int(request.get("inference_steps", 32)), 32)
+    if mode == "lego":
+        request["global_caption"] = request.get("global_caption") or request["caption"]
+    group_id = (source or {}).get("stem_group") or hashlib.sha256(source_audio.read_bytes()).hexdigest()[:20]
+    for take in range(takes):
+        take_seed = _seed_for_stem(seed, take, 1)
+        rendered_duration, actual_device, actual_precision, profile = render_with_recovery(
+            job, request, mode, take_seed, take, takes, progress, setting, device, precision,
+            capability, total_vram, "acestep-v15-base", track_name=track,
+            output_name=f"{take}.wav", metadata_name=f"{take}.json",
+        )
+        if abs(rendered_duration - request["duration"]) > 0.5:
+            raise RuntimeError(f"The generated {track} track does not cover the complete source recording.")
+        metadata_path = job / f"{take}.json"
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        metadata.update(
+            stem_track=track,
+            stem_group=group_id,
+            stem_take=take,
+            source_duration=request["duration"],
+            track_caption=request["caption"],
+            model_name="acestep-v15-base",
+            precision=actual_precision,
+            stability_profile=profile,
+            device=actual_device,
+        )
+        metadata_path.write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
+    (job / "plan.json").write_text(json.dumps({
+        **request, "caption_origin": caption_origin, "device": device,
+        "duration": request["duration"], "stem_count": takes, "stem_track": track,
+        "stem_generation": False, "stem_model": "acestep-v15-base",
+    }, ensure_ascii=False), encoding="utf-8")
+    progress.set(f"Generated {takes} independent {track.replace('_', ' ')} track take(s)")
 
 
 def run(job, progress):
@@ -862,8 +1246,24 @@ def run(job, progress):
     user_query = request.pop("user_query", "")
     source = request.pop("source_metadata", None)
     extension = request.pop("extension", False)
+    stem_generation = request.pop("stem_generation", False)
+    stem_steps = request.pop("stem_steps", 32)
+    selected_track = request.pop("track_name", None)
     if extension and auto_plan and source:
         source = {**source, "lyrics": ""}
+    if stem_generation:
+        if extension or mode != "text2music":
+            raise ValueError("Stem-native generation applies only to new music compositions.")
+        if not 8 <= int(stem_steps) <= 100:
+            raise ValueError("Base stem inference steps must be between 8 and 100")
+        run_stem_generation(job, request, setting, takes, seed, int(stem_steps),
+                            auto_plan, user_query, source, progress)
+        return
+    if mode in ("lego", "extract"):
+        request["track_name"] = selected_track or ("drums" if mode == "lego" else "vocals")
+        request["inference_steps"] = max(int(stem_steps), 32)
+        run_source_track(job, request, setting, takes, seed, auto_plan, source, progress)
+        return
     origin = plan_song(request, user_query, source, progress) if auto_plan else "manual"
     if extension:
         if mode != "repaint":
