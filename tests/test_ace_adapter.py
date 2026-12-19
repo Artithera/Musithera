@@ -332,5 +332,103 @@ class ConditioningTests(unittest.TestCase):
             self.ns['explicit_duration']('Duration: 5 minutes')
 
 
+
+class RenderTakeDurationTests(unittest.TestCase):
+    def test_render_take_returns_audio_duration_and_records_same_metadata(self):
+        import json
+        import tempfile
+
+        class Tensor:
+            ndim = 2
+            shape = (2, 96000)
+
+            def detach(self):
+                return self
+
+            def cpu(self):
+                return self
+
+            def float(self):
+                return self
+
+            def numpy(self):
+                return object()
+
+        class Truth:
+            def all(self):
+                return self
+
+            def item(self):
+                return True
+
+        class Peak:
+            def item(self):
+                return 0.5
+
+        class Torch:
+            @staticmethod
+            def isfinite(_tensor):
+                return Truth()
+
+            @staticmethod
+            def abs(tensor):
+                return tensor
+
+            @staticmethod
+            def max(_tensor):
+                return Peak()
+
+        audio = {
+            'tensor': Tensor(),
+            'sample_rate': 48000,
+            'params': {'seed': 42},
+        }
+        generated = types.SimpleNamespace(
+            success=True,
+            audios=[audio],
+            extra_outputs={},
+            error=None,
+            status_message='',
+        )
+        namespace = {
+            'TASK_INSTRUCTIONS': {'text2music': 'Create music'},
+            'GenerationParams': lambda **kwargs: types.SimpleNamespace(**kwargs),
+            'GenerationConfig': lambda **kwargs: types.SimpleNamespace(**kwargs),
+            'generate_music': lambda *_args, **_kwargs: generated,
+            'torch': Torch,
+            'soundfile': types.SimpleNamespace(write=lambda *_args, **_kwargs: None),
+            'audio_device': 'cpu',
+            'audio_handler': types.SimpleNamespace(
+                dtype='torch.float16',
+                musithera_applied_profile='cpu',
+            ),
+            'audio_model_name': 'mock-turbo',
+        }
+        tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
+        render_take = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == 'render_take'
+        )
+        exec(
+            compile(ast.Module(body=[render_take], type_ignores=[]), str(SOURCE), 'exec'),
+            namespace,
+        )
+        progress = types.SimpleNamespace(
+            set=lambda *_args: None,
+            model_stage=lambda *_args, **_kwargs: None,
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory)
+            duration = namespace['render_take'](
+                job, {'caption': 'Test composition'}, 'text2music',
+                42, 0, 1, progress,
+            )
+            metadata = json.loads((job / '0.json').read_text(encoding='utf-8'))
+
+        self.assertEqual(duration, 2.0)
+        self.assertEqual(metadata['duration'], duration)
+
+
 if __name__ == '__main__':
     unittest.main()
