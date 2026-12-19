@@ -21,6 +21,27 @@ sys.path.insert(0, os.getcwd())
 
 import soundfile
 import torch
+
+
+def configure_cpu_threads():
+    requested = os.environ.get("MUSITHERA_CPU_THREADS", "").strip()
+    try:
+        count = max(1, min(32, int(requested))) if requested else max(1, min(4, (os.cpu_count() or 8) // 2))
+    except ValueError:
+        count = max(1, min(4, (os.cpu_count() or 8) // 2))
+    try:
+        torch.set_num_threads(count)
+    except RuntimeError:
+        pass
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
+    print(f"[Musithera runtime] PyTorch CPU threads: {torch.get_num_threads()}", flush=True)
+
+
+configure_cpu_threads()
+
 from acestep.constants import TASK_INSTRUCTIONS
 from acestep.handler import AceStepHandler
 from acestep.inference import GenerationConfig, GenerationParams, generate_music
@@ -83,6 +104,7 @@ def memory():
 
 GIB = 1024 ** 3
 planner = None
+planner_cuda_baseline = None
 audio_handler = None
 audio_device = None
 audio_precision = None
@@ -90,25 +112,103 @@ audio_profile = None
 audio_model_name = None
 
 
-def release_planner():
-    global planner
-    if planner is not None:
-        current, planner = planner, None
+def cuda_allocated_bytes():
+    if not torch.cuda.is_available():
+        return None
+    try:
+        return int(torch.cuda.memory_allocated())
+    except (RuntimeError, AttributeError):
+        return None
+
+
+def cuda_free_bytes():
+    if not torch.cuda.is_available():
+        return None
+    try:
+        free_bytes, _ = torch.cuda.mem_get_info()
+        return int(free_bytes)
+    except (RuntimeError, AttributeError):
+        return None
+
+
+def reclaim_cuda_memory():
+    if not torch.cuda.is_available():
+        return
+    try:
+        torch.cuda.synchronize()
+    except RuntimeError:
+        pass
+    gc.collect()
+    try:
+        torch.cuda.empty_cache()
+    except RuntimeError:
+        pass
+    gc.collect()
+
+
+def release_planner(progress=None, strict=False):
+    global planner, planner_cuda_baseline
+    current, planner = planner, None
+    baseline, planner_cuda_baseline = planner_cuda_baseline, None
+    if current is None:
+        reclaim_cuda_memory()
+        return True
+    before_allocated = cuda_allocated_bytes()
+    try:
         current.unload()
+    finally:
+        for name in ("llm", "llm_tokenizer", "_hf_model_for_scoring",
+                     "constrained_processor", "_mlx_model"):
+            if hasattr(current, name):
+                setattr(current, name, None)
         del current
-        gc.collect()
+        reclaim_cuda_memory()
+    after_allocated = cuda_allocated_bytes()
+    after_free = cuda_free_bytes()
+    reclaimed = max(0, before_allocated - after_allocated) if before_allocated is not None and after_allocated is not None else 0
+    verified = True
+    if isinstance(baseline, dict) and after_allocated is not None and after_free is not None:
+        verified = (
+            after_allocated <= baseline["allocated"] + 128 * 1024 ** 2
+            and after_free >= baseline["free"] - 128 * 1024 ** 2
+        )
+    if progress is not None:
+        progress.set(
+            f"Planner unloaded; reclaimed {reclaimed / GIB:.2f} GiB CUDA allocation"
+            + (" and verified VRAM release" if verified else "; VRAM release verification failed")
+        )
+    if strict and not verified:
+        raise RuntimeError(
+            "Planner unload did not return CUDA memory to its pre-load baseline "
+            f"(allocated={after_allocated}, free={after_free}, baseline={baseline})"
+        )
+    return verified
 
 
-def release_audio():
+def release_audio(progress=None, strict=False, baseline_bytes=None, label="ACE Step audio model"):
     global audio_handler, audio_device, audio_precision, audio_profile, audio_model_name
-    audio_handler = None
+    current, audio_handler = audio_handler, None
     audio_device = None
     audio_precision = None
     audio_profile = None
     audio_model_name = None
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    before = cuda_allocated_bytes()
+    del current
+    reclaim_cuda_memory()
+    after = cuda_allocated_bytes()
+    reclaimed = max(0, before - after) if before is not None and after is not None else 0
+    verified = baseline_bytes is None or after is None or after <= baseline_bytes + 128 * 1024 ** 2
+    if progress is not None:
+        progress.set(
+            f"{label} unloaded; reclaimed {reclaimed / GIB:.2f} GiB CUDA allocation"
+            + (" and verified VRAM release" if verified else "; VRAM release verification failed")
+        )
+    if strict and not verified:
+        raise RuntimeError(
+            f"{label} unload did not reclaim CUDA memory to its phase baseline "
+            f"(baseline={baseline_bytes}, after={after})"
+        )
+    return verified
 
 
 def bounded_text(value, limit):
@@ -170,29 +270,82 @@ def choose_source_vocals(request, query, source):
     request["vocal_language"] = (source.get("language") or "unknown") if source and not instrumental else "unknown"
 
 
+def local_checkpoint_ready(model_name):
+    root = Path(os.environ.get("ACESTEP_CHECKPOINTS_DIR") or Path.cwd() / "checkpoints")
+    directory = root / model_name
+    weights = (
+        (directory / "model.safetensors").is_file()
+        or (directory / "model.safetensors.index.json").is_file()
+        or any(directory.glob("*.safetensors"))
+    )
+    return (directory / "config.json").is_file() and weights
+
+
+def module_tensors_on_device(module, device):
+    if not isinstance(module, torch.nn.Module):
+        return False
+    tensors = list(module.parameters()) + list(module.buffers())
+    return bool(tensors) and all(tensor.device.type == torch.device(device).type for tensor in tensors)
+
+
 def ensure_planner(progress):
     from acestep.llm_inference import LLMHandler
 
-    checkpoints = Path.cwd() / "checkpoints"
-    model = "acestep-5Hz-lm-0.6B"
-    if not (checkpoints / model / "config.json").is_file():
+    global planner, planner_cuda_baseline
+    checkpoints = Path(os.environ.get("ACESTEP_CHECKPOINTS_DIR") or Path.cwd() / "checkpoints")
+    model_name = "acestep-5Hz-lm-0.6B"
+    if not local_checkpoint_ready(model_name):
         return False
-    global planner
-    if audio_handler is not None and memory()[1] < 6 * GIB:
-        progress.set("Releasing audio model to make room for planning")
-        release_audio()
-    if planner is None:
-        progress.set("Loading local song planning model on CPU")
-        candidate = LLMHandler()
+
+    # Planning owns the GPU phase: no Turbo or Base audio weights remain resident.
+    release_audio(progress, label="Previous audio model")
+    release_planner(progress, strict=True)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    baseline = (
+        {"allocated": cuda_allocated_bytes(), "free": cuda_free_bytes()}
+        if device == "cuda" else None
+    )
+    progress.set(
+        "Loading local 0.6B song planner fully onto CUDA FP32"
+        if device == "cuda" else "Loading local 0.6B song planner on CPU FP32"
+    )
+    candidate = LLMHandler()
+    try:
         status, ready = candidate.initialize(
-            checkpoint_dir=str(checkpoints), lm_model_path=model,
-            backend="pt", device="cpu", dtype=torch.float32,
+            checkpoint_dir=str(checkpoints), lm_model_path=model_name,
+            backend="pt", device=device, offload_to_cpu=False, dtype=torch.float32,
         )
         if not ready:
             raise RuntimeError(status)
+        if (
+            candidate.llm_backend != "pt"
+            or candidate.device != device
+            or candidate.offload_to_cpu
+            or not module_tensors_on_device(candidate.llm, device)
+        ):
+            raise RuntimeError(
+                f"Planner residency verification failed: expected every PyTorch model tensor on {device}"
+            )
+        if any(
+            tensor.is_floating_point() and tensor.dtype != torch.float32
+            for tensor in list(candidate.llm.parameters()) + list(candidate.llm.buffers())
+        ):
+            raise RuntimeError("Planner did not honor FP32 weights")
         planner = candidate
-    else:
-        progress.set("Reusing local song planning model")
+        planner_cuda_baseline = baseline
+        if device == "cuda":
+            progress.set("Planner fully resident on CUDA FP32")
+    except Exception:
+        try:
+            candidate.unload()
+        finally:
+            for name in ("llm", "llm_tokenizer", "_hf_model_for_scoring",
+                         "constrained_processor", "_mlx_model"):
+                if hasattr(candidate, name):
+                    setattr(candidate, name, None)
+            del candidate
+            reclaim_cuda_memory()
+        raise
     return True
 
 
@@ -489,10 +642,8 @@ def plan_song(request, user_query, source, progress):
             request["vocal_language"] = result.language or request["vocal_language"]
         return "formatted" if accepted and candidate != target else "request_target"
     finally:
-        total, available = memory()
-        if total < 24 * GIB or available < 6 * GIB:
-            progress.set("Releasing song planning model")
-            release_planner()
+        progress.set("Unloading song planner before audio model initialization")
+        release_planner(progress, strict=True)
 
 
 STEM_TRACKS = (
@@ -760,13 +911,26 @@ def install_finite_boundaries(handler, decoder_diagnostics=False):
 
 
 def _map_tensors_to_device_dtype(value, device, dtype, cache=None):
-    """Move nested tensors while leaving opaque cache objects intact."""
+    """Move nested tensors with memoized pinned CPU-to-CUDA staging where useful."""
     if torch.is_tensor(value):
         key = (id(value), str(device), dtype)
         if cache is not None and key in cache:
             return cache[key]
+        target = torch.device(device)
         target_dtype = dtype if value.is_floating_point() else value.dtype
-        moved = value.to(device=device, dtype=target_dtype)
+        source = value
+        if target.type == "cuda" and value.device.type == "cpu":
+            try:
+                if value.numel() * value.element_size() >= 1024 * 1024 and not value.is_pinned():
+                    source = value.pin_memory()
+                    if cache is not None:
+                        cache[("pinned", key)] = source
+            except (RuntimeError, NotImplementedError):
+                source = value
+        moved = source.to(
+            device=target, dtype=target_dtype,
+            non_blocking=target.type == "cuda" and source.device.type == "cpu" and source.is_pinned(),
+        )
         if cache is not None:
             cache[key] = moved
         return moved
@@ -779,9 +943,10 @@ def _map_tensors_to_device_dtype(value, device, dtype, cache=None):
     return value
 
 
-def _module_tensor_bytes(module):
+def _module_tensor_bytes(module, dtype=None):
     if torch.is_tensor(module):
-        return module.numel() * module.element_size()
+        target_dtype = dtype if dtype is not None and module.is_floating_point() else module.dtype
+        return module.numel() * torch.empty((), dtype=target_dtype).element_size()
     if not isinstance(module, torch.nn.Module):
         return 0
     tensors = list(module.parameters()) + list(module.buffers())
@@ -790,21 +955,22 @@ def _module_tensor_bytes(module):
     for tensor in tensors:
         if id(tensor) not in seen:
             seen.add(id(tensor))
-            total += tensor.numel() * tensor.element_size()
+            target_dtype = dtype if dtype is not None and tensor.is_floating_point() else tensor.dtype
+            total += tensor.numel() * torch.empty((), dtype=target_dtype).element_size()
     return total
 
 
-def _module_needs_placement(module, device):
+def _module_needs_placement(module, device, dtype=torch.float32):
     target = torch.device(device)
     return any(
         tensor.device.type != target.type
-        or (tensor.is_floating_point() and tensor.dtype != torch.float32)
+        or (tensor.is_floating_point() and tensor.dtype != dtype)
         for tensor in list(module.parameters()) + list(module.buffers())
     )
 
 
 def plan_cuda_layer_prefix(layer_sizes, free_bytes, reserve_bytes, max_layers=None):
-    """Choose the largest contiguous FP32 layer prefix while preserving headroom."""
+    """Choose the largest contiguous decoder prefix while preserving memory headroom."""
     limit = len(layer_sizes) if max_layers is None else min(len(layer_sizes), max(0, int(max_layers)))
     used = 0
     count = 0
@@ -815,6 +981,14 @@ def plan_cuda_layer_prefix(layer_sizes, free_bytes, reserve_bytes, max_layers=No
         used += size
         count += 1
     return count, used
+
+
+def decoder_vram_reserve(total_vram, transient_bytes=0, target_gib=7.0):
+    """Reserve enough free memory to cap all GPU use at the configured target."""
+    target = min(int(target_gib * GIB), int(total_vram * 0.875))
+    headroom = max(0, int(total_vram) - target)
+    transient_reserve = int(transient_bytes) + 512 * 1024 ** 2 if transient_bytes else 512 * 1024 ** 2
+    return max(headroom, transient_reserve)
 
 
 def _clear_cross_attention_cache(past_key_values, layer_indices):
@@ -864,7 +1038,7 @@ def _offload_mixed_decoder_suffix_to_cpu(handler, start_index, past_key_values=N
     if not indices or state["gpu_layer_count"] - len(indices) < 1:
         return 0
 
-    required_bytes = sum(state["layer_bytes"][i] for i in indices)
+    required_bytes = sum(state["cpu_layer_bytes"][i] for i in indices)
     total_ram, available_ram = memory()
     ram_reserve = max(GIB, int(total_ram * 0.08)) + 512 * 1024 ** 2 if total_ram else 0
     if total_ram and available_ram < required_bytes + ram_reserve:
@@ -878,9 +1052,10 @@ def _offload_mixed_decoder_suffix_to_cpu(handler, start_index, past_key_values=N
         pass
 
     moved = []
+    cpu_dtype = state["cpu_dtype"]
     for index in indices:
         try:
-            state["layers"][index].to(device="cpu", dtype=torch.float32)
+            state["layers"][index].to(device="cpu", dtype=cpu_dtype)
         except Exception:
             break
         devices[index] = "cpu"
@@ -893,9 +1068,10 @@ def _offload_mixed_decoder_suffix_to_cpu(handler, start_index, past_key_values=N
     except RuntimeError:
         pass
     state["gpu_layer_count"] = sum(device == "cuda" for device in devices)
-    handler.musithera_applied_profile = f"mixed-cpu-fp32:{state['gpu_layer_count']}"
+    handler.musithera_applied_profile = f"{state['profile_name']}:{state['gpu_layer_count']}"
     state["progress"].set(
-        f"VRAM pressure: moved {len(moved)} decoder layer(s) to CPU FP32; "
+        f"VRAM pressure: moved {len(moved)} decoder layer(s) to CPU "
+        f"{str(cpu_dtype).removeprefix('torch.').upper()}; "
         f"{state['gpu_layer_count']} remain on CUDA"
     )
     return len(moved)
@@ -913,13 +1089,16 @@ def offload_last_mixed_decoder_layer(handler):
 
 
 def install_decoder_layer_dispatch(decoder, state):
-    """Dispatch ACE transformer blocks to their persistent FP32 CPU/GPU placement."""
+    """Dispatch transformer blocks to persistent, dtype-specific CPU/GPU placement."""
     if getattr(decoder, "_musithera_layer_dispatch", False):
         return False
     layers = state["layers"]
     local = threading.local()
     original_decoder_forward = decoder.forward
     original_layer_forwards = [layer.forward for layer in layers]
+
+    def dtype_for(device):
+        return state.get("cuda_dtype", torch.float32) if torch.device(device).type == "cuda" else state.get("cpu_dtype", torch.float32)
 
     for index, layer in enumerate(layers):
         original_layer_forward = original_layer_forwards[index]
@@ -929,12 +1108,13 @@ def install_decoder_layer_dispatch(decoder, state):
             if cache is None:
                 cache = {}
             target = state["layer_devices"][_index]
+            target_dtype = dtype_for(target)
             mapped_args = tuple(
-                _map_tensors_to_device_dtype(value, target, torch.float32, cache)
+                _map_tensors_to_device_dtype(value, target, target_dtype, cache)
                 for value in args
             )
             mapped_kwargs = {
-                key: _map_tensors_to_device_dtype(value, target, torch.float32, cache)
+                key: _map_tensors_to_device_dtype(value, target, target_dtype, cache)
                 for key, value in kwargs.items()
             }
             try:
@@ -949,12 +1129,13 @@ def install_decoder_layer_dispatch(decoder, state):
                 if not _offload_mixed_decoder_suffix_to_cpu(state["handler"], _index, past):
                     raise
                 target = state["layer_devices"][_index]
+                target_dtype = dtype_for(target)
                 mapped_args = tuple(
-                    _map_tensors_to_device_dtype(value, target, torch.float32, cache)
+                    _map_tensors_to_device_dtype(value, target, target_dtype, cache)
                     for value in args
                 )
                 mapped_kwargs = {
-                    key: _map_tensors_to_device_dtype(value, target, torch.float32, cache)
+                    key: _map_tensors_to_device_dtype(value, target, target_dtype, cache)
                     for key, value in kwargs.items()
                 }
                 with torch.autocast(device_type="cpu", enabled=False):
@@ -965,7 +1146,12 @@ def install_decoder_layer_dispatch(decoder, state):
                 if _index + 1 < len(state["layer_devices"])
                 else getattr(local, "output_device", state["output_device"])
             )
-            return _map_tensors_to_device_dtype(outputs, next_device, torch.float32, cache)
+            next_dtype = (
+                dtype_for(next_device)
+                if _index + 1 < len(state["layer_devices"])
+                else getattr(local, "output_dtype", state.get("cuda_dtype", torch.float32))
+            )
+            return _map_tensors_to_device_dtype(outputs, next_device, next_dtype, cache)
 
         layer.forward = forward_on_resident_device
 
@@ -975,14 +1161,17 @@ def install_decoder_layer_dispatch(decoder, state):
             hidden = args[0]
         previous_cache = getattr(local, "tensor_cache", None)
         previous_output = getattr(local, "output_device", None)
+        previous_dtype = getattr(local, "output_dtype", None)
         local.tensor_cache = {}
         local.output_device = hidden.device if torch.is_tensor(hidden) else torch.device(state["output_device"])
+        local.output_dtype = hidden.dtype if torch.is_tensor(hidden) else state.get("cuda_dtype", torch.float32)
         try:
             with torch.autocast(device_type=local.output_device.type, enabled=False):
                 return original_decoder_forward(*args, **kwargs)
         finally:
             local.tensor_cache = previous_cache
             local.output_device = previous_output
+            local.output_dtype = previous_dtype
 
     decoder.forward = forward_with_mixed_layers
     decoder._musithera_layer_dispatch = True
@@ -1000,8 +1189,13 @@ def restore_decoder_layer_dispatch(decoder, state):
     delattr(decoder, "_musithera_layer_dispatch")
 
 
-def install_mixed_decoder_offload(handler, progress, max_cuda_layers=None):
-    """Keep a VRAM-budgeted FP32 decoder prefix on CUDA and overflow layers in system RAM."""
+def install_mixed_decoder_offload(
+    handler, progress, max_cuda_layers=None, *,
+    cuda_dtype=torch.float32, cpu_dtype=torch.float32,
+    model_cpu_dtype=torch.float32, condition_cpu_dtype=torch.float32,
+    profile_name="mixed-cpu-fp32", target_vram_gib=7.0,
+):
+    """Keep a budgeted decoder prefix on CUDA and execute remaining layers in system RAM."""
     if handler.device != "cuda" or not torch.cuda.is_available():
         return None
     model = getattr(handler, "model", None)
@@ -1023,8 +1217,10 @@ def install_mixed_decoder_offload(handler, progress, max_cuda_layers=None):
     auxiliary = [getattr(decoder, name, None) for name in names]
     scale_shift = getattr(decoder, "scale_shift_table", None)
     null_condition = getattr(model, "null_condition_emb", None)
+    condition_modules = [getattr(model, name, None) for name in ("encoder", "tokenizer", "detokenizer")]
     if (
         any(not isinstance(module, torch.nn.Module) for module in auxiliary)
+        or not all(isinstance(module, torch.nn.Module) for module in condition_modules)
         or not torch.is_tensor(scale_shift)
         or not torch.is_tensor(null_condition)
     ):
@@ -1036,15 +1232,16 @@ def install_mixed_decoder_offload(handler, progress, max_cuda_layers=None):
     except (TypeError, ValueError):
         return None
 
-    model.to(device="cpu", dtype=torch.float32)
-    if any(parameter.is_floating_point() and parameter.dtype != torch.float32 for parameter in model.parameters()):
-        return None
+    model.to(device="cpu", dtype=model_cpu_dtype)
+    for module in condition_modules:
+        module.to(device="cpu", dtype=condition_cpu_dtype)
 
-    layer_bytes = [_module_tensor_bytes(layer) for layer in layers]
+    gpu_layer_bytes = [_module_tensor_bytes(layer, cuda_dtype) for layer in layers]
+    cpu_layer_bytes = [_module_tensor_bytes(layer, cpu_dtype) for layer in layers]
     auxiliary_bytes = (
-        sum(_module_tensor_bytes(module) for module in auxiliary)
-        + _module_tensor_bytes(scale_shift)
-        + _module_tensor_bytes(null_condition)
+        sum(_module_tensor_bytes(module, cuda_dtype) for module in auxiliary)
+        + _module_tensor_bytes(scale_shift, cuda_dtype)
+        + _module_tensor_bytes(null_condition, cuda_dtype)
     )
     transient_bytes = 0
     for module in (getattr(handler, "text_encoder", None), getattr(handler, "vae", None)):
@@ -1060,38 +1257,32 @@ def install_mixed_decoder_offload(handler, progress, max_cuda_layers=None):
         free_bytes, total_vram = torch.cuda.mem_get_info()
     except (RuntimeError, AttributeError):
         return None
-    reserve_bytes = max(
-        GIB,
-        int(total_vram * 0.12),
-        transient_bytes + 512 * 1024 ** 2,
-    ) + 256 * 1024 ** 2
+    reserve_bytes = decoder_vram_reserve(total_vram, transient_bytes, target_vram_gib)
     if free_bytes < auxiliary_bytes + reserve_bytes:
-        progress.set("Insufficient VRAM headroom for mixed FP32 decoder placement")
+        progress.set("Insufficient VRAM headroom for mixed decoder placement")
         return None
 
     moved_auxiliary = []
     try:
         for module in auxiliary:
-            module.to(device="cuda", dtype=torch.float32)
+            module.to(device="cuda", dtype=cuda_dtype)
             moved_auxiliary.append(module)
         with torch.no_grad():
-            scale_shift.data = scale_shift.data.to(device="cuda", dtype=torch.float32)
-            null_condition.data = null_condition.data.to(device="cuda", dtype=torch.float32)
+            scale_shift.data = scale_shift.data.to(device="cuda", dtype=cuda_dtype)
+            null_condition.data = null_condition.data.to(device="cuda", dtype=cuda_dtype)
         free_after_auxiliary, _ = torch.cuda.mem_get_info()
-        planned_count, _ = plan_cuda_layer_prefix(
-            layer_bytes, free_after_auxiliary, reserve_bytes, max_cuda_layers
-        )
+        planned_count, _ = plan_cuda_layer_prefix(gpu_layer_bytes, free_after_auxiliary, reserve_bytes, max_cuda_layers)
         gpu_count = 0
         for index in range(planned_count):
             try:
-                layers[index].to(device="cuda", dtype=torch.float32)
+                layers[index].to(device="cuda", dtype=cuda_dtype)
                 free_after_layer, _ = torch.cuda.mem_get_info()
                 if free_after_layer < reserve_bytes:
-                    layers[index].to(device="cpu", dtype=torch.float32)
+                    layers[index].to(device="cpu", dtype=cpu_dtype)
                     break
                 gpu_count += 1
             except Exception as exc:
-                layers[index].to(device="cpu", dtype=torch.float32)
+                layers[index].to(device="cpu", dtype=cpu_dtype)
                 try:
                     torch.cuda.empty_cache()
                 except RuntimeError:
@@ -1100,32 +1291,37 @@ def install_mixed_decoder_offload(handler, progress, max_cuda_layers=None):
                 break
     except Exception:
         for layer in layers:
-            layer.to(device="cpu", dtype=torch.float32)
+            layer.to(device="cpu", dtype=cpu_dtype)
         for module in moved_auxiliary:
-            module.to(device="cpu", dtype=torch.float32)
+            module.to(device="cpu", dtype=model_cpu_dtype)
         with torch.no_grad():
-            scale_shift.data = scale_shift.data.to(device="cpu", dtype=torch.float32)
-            null_condition.data = null_condition.data.to(device="cpu", dtype=torch.float32)
-        torch.cuda.empty_cache()
+            scale_shift.data = scale_shift.data.to(device="cpu", dtype=model_cpu_dtype)
+            null_condition.data = null_condition.data.to(device="cpu", dtype=model_cpu_dtype)
+        reclaim_cuda_memory()
         return None
 
     if gpu_count == 0:
         for module in moved_auxiliary:
-            module.to(device="cpu", dtype=torch.float32)
+            module.to(device="cpu", dtype=model_cpu_dtype)
         with torch.no_grad():
-            scale_shift.data = scale_shift.data.to(device="cpu", dtype=torch.float32)
-            null_condition.data = null_condition.data.to(device="cpu", dtype=torch.float32)
-        torch.cuda.empty_cache()
-        progress.set("No complete FP32 decoder layer fits within the reserved VRAM budget")
+            scale_shift.data = scale_shift.data.to(device="cpu", dtype=model_cpu_dtype)
+            null_condition.data = null_condition.data.to(device="cpu", dtype=model_cpu_dtype)
+        reclaim_cuda_memory()
+        progress.set("No complete decoder layer fits within the reserved VRAM budget")
         return None
 
     state = {
         "handler": handler,
         "layers": layers,
-        "layer_bytes": layer_bytes,
+        "layer_bytes": gpu_layer_bytes,
+        "cpu_layer_bytes": cpu_layer_bytes,
         "layer_devices": ["cuda"] * gpu_count + ["cpu"] * (len(layers) - gpu_count),
         "gpu_layer_count": gpu_count,
+        "cuda_dtype": cuda_dtype,
+        "cpu_dtype": cpu_dtype,
+        "profile_name": profile_name,
         "auxiliary": auxiliary,
+        "condition_modules": condition_modules,
         "scale_shift": scale_shift,
         "null_condition": null_condition,
         "progress": progress,
@@ -1137,34 +1333,38 @@ def install_mixed_decoder_offload(handler, progress, max_cuda_layers=None):
 
     def restore_mixed_placement():
         for index, layer in enumerate(layers):
-            if _module_needs_placement(layer, state["layer_devices"][index]):
-                layer.to(device=state["layer_devices"][index], dtype=torch.float32)
+            target = state["layer_devices"][index]
+            dtype = cuda_dtype if target == "cuda" else cpu_dtype
+            if _module_needs_placement(layer, target, dtype):
+                layer.to(device=target, dtype=dtype)
         for module in auxiliary:
-            if _module_needs_placement(module, "cuda"):
-                module.to(device="cuda", dtype=torch.float32)
-        if scale_shift.device.type != "cuda" or scale_shift.dtype != torch.float32:
+            if _module_needs_placement(module, "cuda", cuda_dtype):
+                module.to(device="cuda", dtype=cuda_dtype)
+        for module in condition_modules:
+            if _module_needs_placement(module, "cpu", condition_cpu_dtype):
+                module.to(device="cpu", dtype=condition_cpu_dtype)
+        if scale_shift.device.type != "cuda" or scale_shift.dtype != cuda_dtype:
             with torch.no_grad():
-                scale_shift.data = scale_shift.data.to(device="cuda", dtype=torch.float32)
-        if null_condition.device.type != "cuda" or null_condition.dtype != torch.float32:
+                scale_shift.data = scale_shift.data.to(device="cuda", dtype=cuda_dtype)
+        if null_condition.device.type != "cuda" or null_condition.dtype != cuda_dtype:
             with torch.no_grad():
-                null_condition.data = null_condition.data.to(device="cuda", dtype=torch.float32)
-        state["layer_bytes"] = [_module_tensor_bytes(layer) for layer in layers]
+                null_condition.data = null_condition.data.to(device="cuda", dtype=cuda_dtype)
         state["gpu_layer_count"] = sum(device == "cuda" for device in state["layer_devices"])
-        handler.musithera_applied_profile = f"mixed-cpu-fp32:{state['gpu_layer_count']}"
+        handler.musithera_applied_profile = f"{profile_name}:{state['gpu_layer_count']}"
 
     try:
         if not install_decoder_layer_dispatch(decoder, state):
             raise RuntimeError("ACE decoder forward is already wrapped")
 
         def prepare_condition_on_cpu(*args, **kwargs):
-            cpu_args = _map_tensors_to_device_dtype(args, "cpu", torch.float32)
+            cpu_args = _map_tensors_to_device_dtype(args, "cpu", condition_cpu_dtype)
             cpu_kwargs = {
-                key: _map_tensors_to_device_dtype(value, "cpu", torch.float32)
+                key: _map_tensors_to_device_dtype(value, "cpu", condition_cpu_dtype)
                 for key, value in kwargs.items()
             }
             with torch.autocast(device_type="cpu", enabled=False):
                 output = original_prepare(*cpu_args, **cpu_kwargs)
-            return _map_tensors_to_device_dtype(output, "cuda", torch.float32)
+            return _map_tensors_to_device_dtype(output, "cuda", cuda_dtype)
 
         def mixed_model_context(model_name):
             if model_name == "model":
@@ -1177,9 +1377,11 @@ def install_mixed_decoder_offload(handler, progress, max_cuda_layers=None):
         handler._musithera_mixed_device_map = state
         model._musithera_mixed_device_map = state
         restore_mixed_placement()
+        used_gib = (total_vram - torch.cuda.mem_get_info()[0]) / GIB
         progress.set(
-            f"FP32 mixed decoder active: {gpu_count}/{len(layers)} layers on CUDA, "
-            f"{len(layers) - gpu_count} on CPU; reserving {reserve_bytes / GIB:.2f} GiB VRAM"
+            f"{str(cuda_dtype).removeprefix('torch.').upper()} mixed decoder active: "
+            f"{gpu_count}/{len(layers)} layers on CUDA, {len(layers) - gpu_count} on CPU; "
+            f"GPU usage {used_gib:.2f} GiB, target <= {target_vram_gib:.1f} GiB"
         )
         return state
     except Exception:
@@ -1191,25 +1393,40 @@ def install_mixed_decoder_offload(handler, progress, max_cuda_layers=None):
             delattr(handler, "_verify_decoder_device_dtype")
         restore_decoder_layer_dispatch(decoder, state)
         for layer in layers:
-            layer.to(device="cpu", dtype=torch.float32)
+            layer.to(device="cpu", dtype=cpu_dtype)
         for module in auxiliary:
-            module.to(device="cpu", dtype=torch.float32)
+            module.to(device="cpu", dtype=model_cpu_dtype)
         with torch.no_grad():
-            scale_shift.data = scale_shift.data.to(device="cpu", dtype=torch.float32)
-            null_condition.data = null_condition.data.to(device="cpu", dtype=torch.float32)
-        torch.cuda.empty_cache()
+            scale_shift.data = scale_shift.data.to(device="cpu", dtype=model_cpu_dtype)
+            null_condition.data = null_condition.data.to(device="cpu", dtype=model_cpu_dtype)
+        reclaim_cuda_memory()
         return None
 
 
 def decoder_profile_family(profile):
-    return "mixed-cpu-fp32" if str(profile).startswith("mixed-cpu-fp32") else profile
+    for family in ("mixed-cpu-fp32", "mixed-cpu-fp16"):
+        if str(profile).startswith(family):
+            return family
+    return profile
+
+
+def stem_generation_settings(mode):
+    if mode == "fast":
+        return 16, 1.0
+    if mode == "quality":
+        return 32, 7.0
+    raise ValueError("Stem mode must be 'fast' or 'quality'")
 
 
 def profile_needs_decoder_diagnostics(profile):
     return profile == "lyric-tail"
 
 
-def recovery_profiles(device, precision, capability, total_vram, task_type=None):
+def recovery_profiles(device, precision, capability, total_vram, task_type=None, model_name="acestep-v15-turbo"):
+    if model_name == "acestep-v15-xl-turbo":
+        if device == "cuda" and precision == "float16":
+            return [("cuda", "float16", "mixed-cpu-fp16")]
+        return [(device, precision, "native")]
     if device != "cuda":
         return [(device, precision, "native")]
     if task_type in ("lego", "extract", "complete") and capability is not None and capability[0] < 8:
@@ -1242,7 +1459,7 @@ def profile_key(request, capability, total_vram, model_name="acestep-v15-turbo")
                     st = file.stat()
                     files.append((component, file.name, st.st_size, st.st_mtime_ns))
         gpu = torch.cuda.get_device_properties(torch.cuda.current_device())
-        identity = [9, model_name, str(root.resolve()), files, sys.version, str(torch.__version__), str(torch.version.cuda),
+        identity = [10, model_name, str(root.resolve()), files, sys.version, str(torch.__version__), str(torch.version.cuda),
                     os.environ.get("ACESTEP_VAE_CHECKPOINT"),
                     gpu.name, capability, total_vram, request["task_type"],
                     math.ceil(request["duration"] / 30), math.ceil(len(request["lyrics"]) / 128),
@@ -1392,17 +1609,25 @@ def load_audio_model(device, precision, progress, profile="native", model_name="
             if actual != "float16" or not install_lyric_profile(candidate.model, profile):
                 raise RuntimeError("Requested lyric precision guard unavailable for this checkpoint layout")
             progress.set("Full lyric encoder FP32 active")
-        elif decoder_profile_family(profile) == "mixed-cpu-fp32":
-            if device != "cuda" or actual != "float32":
-                raise RuntimeError("Mixed decoder offload requires CUDA FP32 model weights")
+        elif decoder_profile_family(profile) in ("mixed-cpu-fp32", "mixed-cpu-fp16"):
+            family = decoder_profile_family(profile)
+            expected = "float32" if family == "mixed-cpu-fp32" else "float16"
+            if device != "cuda" or actual != expected:
+                raise RuntimeError(f"{family} decoder offload requires CUDA {expected.upper()} model weights")
             max_cuda_layers = None
             if ":" in profile:
                 try:
                     max_cuda_layers = int(profile.rsplit(":", 1)[1])
                 except ValueError as exc:
                     raise RuntimeError("Invalid cached mixed decoder layer count") from exc
-            if install_mixed_decoder_offload(candidate, progress, max_cuda_layers) is None:
-                raise RuntimeError("Mixed FP32 decoder placement unavailable under the current memory budget")
+            dtype = torch.float32 if expected == "float32" else torch.float16
+            if install_mixed_decoder_offload(
+                candidate, progress, max_cuda_layers,
+                cuda_dtype=dtype, cpu_dtype=dtype, model_cpu_dtype=dtype,
+                condition_cpu_dtype=torch.float32, profile_name=family,
+                target_vram_gib=7.0,
+            ) is None:
+                raise RuntimeError(f"{family} decoder placement unavailable under the current memory budget")
             applied = candidate.musithera_applied_profile
         elif profile != "native":
             raise RuntimeError(f"Unknown numerical stability profile: {profile}")
@@ -1456,7 +1681,10 @@ def render_take(job, request, mode, seed, index, takes, progress, track_name=Non
             for name in ("dit_encoder_time_cost", "dit_diffusion_time_cost", "dit_vae_decode_time_cost", "dit_offload_time_cost"):
                 value = costs.get(name)
                 if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0:
-                    stream.write(f"ACE Step {name} (take {index + 1})\t{value:.6f}\n")
+                    subject = track_name or "arrangement guide"
+                    stream.write(
+                        f"ACE Step {name} ({model_name}, {subject}, take {index + 1})\t{value:.6f}\n"
+                    )
     if audio_device == "cuda":
         try:
             print(f"CUDA peak allocated {torch.cuda.max_memory_allocated() / GIB:.2f} GiB; reserved {torch.cuda.max_memory_reserved() / GIB:.2f} GiB", flush=True)
@@ -1498,18 +1726,26 @@ def render_take(job, request, mode, seed, index, takes, progress, track_name=Non
 def render_with_recovery(job, request, mode, seed, index, total, progress, setting,
                          initial_device, initial_precision, capability, total_vram,
                          model_name, track_name=None, output_name=None, metadata_name=None):
-    profiles = recovery_profiles(initial_device, initial_precision, capability, total_vram, mode)
+    profiles = recovery_profiles(
+        initial_device, initial_precision, capability, total_vram, mode, model_name=model_name
+    )
     pascal_base_task = (
         initial_device == "cuda" and capability is not None
         and capability[0] < 8 and mode in ("lego", "extract", "complete")
     )
-    recovery_enabled = setting == "auto" or pascal_base_task
-    key = profile_key(request, capability, total_vram, model_name) if initial_device == "cuda" and (setting == "auto" or pascal_base_task) else None
-    if setting == "auto" or pascal_base_task:
+    xl_guide = model_name == "acestep-v15-xl-turbo"
+    recovery_enabled = setting == "auto" or pascal_base_task or xl_guide
+    key = profile_key(request, capability, total_vram, model_name) if initial_device == "cuda" and (setting == "auto" or pascal_base_task or xl_guide) else None
+    if setting == "auto" or pascal_base_task or xl_guide:
         cached = read_profiles().get(key)
-        if (pascal_base_task and isinstance(cached, (list, tuple)) and len(cached) == 3
-                and cached[0] == "cuda" and cached[1] == "float32"
-                and isinstance(cached[2], str) and cached[2].startswith("mixed-cpu-fp32:")):
+        cached_mixed = (
+            isinstance(cached, (list, tuple)) and len(cached) == 3
+            and cached[0] == "cuda"
+            and cached[1] == ("float16" if xl_guide else "float32")
+            and isinstance(cached[2], str)
+            and cached[2].startswith("mixed-cpu-fp16:" if xl_guide else "mixed-cpu-fp32:")
+        )
+        if cached_mixed:
             profiles = [tuple(cached), *[item for item in profiles if item[0] == "cpu"]]
         else:
             profiles = ordered_profiles(profiles, cached, allow_cpu=pascal_base_task)
@@ -1525,7 +1761,7 @@ def render_with_recovery(job, request, mode, seed, index, total, progress, setti
                                    track_name, output_name, metadata_name)
             if key and (device == "cuda" or pascal_base_task):
                 actual_profile = audio_handler.musithera_applied_profile
-                if profile.startswith("mixed-cpu-fp32") and actual_profile.startswith("mixed-cpu-fp32:"):
+                if decoder_profile_family(profile).startswith("mixed-cpu-") and actual_profile.startswith("mixed-cpu-"):
                     write_profile(key, (device, precision, actual_profile), allow_cpu=pascal_base_task)
                 elif profile in ("native", "lyric-tail", "lyric-full") and actual_profile == profile:
                     write_profile(key, (device, precision, profile), allow_cpu=pascal_base_task)
@@ -1538,9 +1774,9 @@ def render_with_recovery(job, request, mode, seed, index, total, progress, setti
                 "requested lyric precision guard unavailable" in lowered
             )
             retryable = numerical_failure(message) or out_of_memory or unavailable_guard
-            unavailable_mixed = "mixed fp32 decoder placement unavailable" in lowered
+            unavailable_mixed = "mixed fp32 decoder placement unavailable" in lowered or "mixed-cpu-fp16 decoder placement unavailable" in lowered
             retryable = retryable or unavailable_mixed
-            if (out_of_memory and decoder_profile_family(profile) == "mixed-cpu-fp32"
+            if (out_of_memory and decoder_profile_family(profile).startswith("mixed-cpu-")
                     and audio_handler is not None and offload_last_mixed_decoder_layer(audio_handler)):
                 progress.set("VRAM pressure: offloaded another FP32 decoder layer to CPU; retrying the same take and seed")
                 continue
@@ -1583,19 +1819,28 @@ def lyrics_for_stem(track, lyrics):
     return (lyrics or "") if track in ("vocals", "backing_vocals") else ""
 
 
-def run_stem_generation(job, request, setting, takes, seed, stem_steps,
+def _append_timing(job, label, seconds):
+    if not math.isfinite(seconds) or seconds < 0:
+        return
+    with (job / "timings.txt").open("a", encoding="utf-8") as stream:
+        stream.write(f"{label}\t{seconds:.6f}\n")
+
+
+def run_stem_generation(job, request, setting, takes, seed, stem_mode,
                         auto_plan, user_query, source, progress):
     if request.get("task_type") != "text2music":
         raise ValueError("Automatic stem generation is currently for new compositions. Use the dedicated source-edit tasks for existing audio.")
-    if not (Path.cwd() / "checkpoints" / "acestep-v15-base" / "model.safetensors").is_file():
-        raise RuntimeError("Stem-native music generation requires the ACE Step 1.5 Base checkpoint at checkpoints/acestep-v15-base/model.safetensors. Existing single-mix generation remains available when stem generation is disabled.")
+    if not local_checkpoint_ready("acestep-v15-base"):
+        raise RuntimeError("Stem-native generation requires the local ACE Step 1.5 Base checkpoint. Automatic downloads are disabled.")
     if "global_caption" not in inspect.signature(GenerationParams).parameters:
         raise RuntimeError("This ACE Step installation lacks global_caption support for synchronized Lego stem generation. Update the local ACE Step 1.5 runtime.")
+
     origin = plan_song(request, user_query, source, progress) if auto_plan else "manual"
     validate_conditioning(request)
     if (job / "reference.wav").is_file():
         request["reference_audio"] = str(job / "reference.wav")
     tracks = plan_stem_tracks(request["caption"], user_query, request["instrumental"], request["lyrics"])
+    stem_steps, stem_guidance = stem_generation_settings(stem_mode)
     global_caption = bounded_text(
         "User direction: " + bounded_text(user_query, 180) + ". Composition: " + request["caption"],
         512,
@@ -1616,28 +1861,90 @@ def run_stem_generation(job, request, setting, takes, seed, stem_steps,
     if initial_device == "cuda":
         progress.set(f"CUDA compute capability {capability[0]}.{capability[1]}")
 
+    # Planning has finished; do not initialize any audio checkpoint until the planner is gone.
+    release_planner(progress, strict=True)
+    release_audio(progress, label="Previous audio model")
+
     guide_paths = []
     guide_durations = []
-    progress.set("Generating shared arrangement guides")
+    guide_baseline = None
     guide_request = dict(request)
     guide_request["task_type"] = "text2music"
     guide_request.pop("global_caption", None)
-    for take in range(takes):
-        guide_path = f"guide-{take}.wav"
-        metadata_path = f"guide-{take}.json"
-        guide_seed = _seed_for_stem(seed, take, 0)
-        guide_duration, _, _, _ = render_with_recovery(
-            job, guide_request, "text2music", guide_seed, take, takes, progress,
-            setting, initial_device, initial_precision, capability, total_vram,
-            "acestep-v15-turbo", output_name=guide_path, metadata_name=metadata_path,
-        )
-        if abs(guide_duration - duration) > max(2.0, duration * 0.08):
-            raise RuntimeError(
-                f"The arrangement guide rendered {guide_duration:.1f}s instead of the requested {duration:.1f}s. "
-                "The guide was rejected rather than generating stems from a truncated composition."
+    guide_request["inference_steps"] = 8
+    guide_request["guidance_scale"] = 1.0
+    guide_request["shift"] = 1.0
+
+    def render_guides(model_name, precision):
+        nonlocal guide_paths, guide_durations, guide_baseline
+        guide_paths = []
+        guide_durations = []
+        guide_baseline = cuda_allocated_bytes() if initial_device == "cuda" else None
+        for take in range(takes):
+            guide_started = time.perf_counter()
+            guide_path = f"guide-{take}.wav"
+            metadata_path = f"guide-{take}.json"
+            guide_seed = _seed_for_stem(seed, take, 0)
+            guide_duration, _, _, _ = render_with_recovery(
+                job, guide_request, "text2music", guide_seed, take, takes, progress,
+                setting, initial_device, precision, capability, total_vram,
+                model_name, output_name=guide_path, metadata_name=metadata_path,
             )
-        guide_paths.append(job / guide_path)
-        guide_durations.append(guide_duration)
+            _append_timing(
+                job, f"Arrangement guide {model_name} total (take {take + 1})",
+                time.perf_counter() - guide_started,
+            )
+            if abs(guide_duration - duration) > max(2.0, duration * 0.08):
+                raise RuntimeError(
+                    f"The arrangement guide rendered {guide_duration:.1f}s instead of the requested {duration:.1f}s. "
+                    "The guide was rejected rather than generating stems from a truncated composition."
+                )
+            guide_paths.append(job / guide_path)
+            guide_durations.append(guide_duration)
+        release_audio(
+            progress, strict=True, baseline_bytes=guide_baseline,
+            label=f"{model_name} arrangement guide model",
+        )
+
+    guide_model_name = "acestep-v15-turbo"
+    xl_ready = (
+        initial_device == "cuda"
+        and setting in ("auto", "float16")
+        and local_checkpoint_ready("acestep-v15-xl-turbo")
+    )
+    if xl_ready:
+        guide_model_name = "acestep-v15-xl-turbo"
+        try:
+            progress.set("Using local ACE Step XL Turbo for native eight-step arrangement guides")
+            render_guides(guide_model_name, "float16")
+        except Exception as exc:
+            reason = str(exc).splitlines()[0][:180]
+            del exc
+            # A complete guide set must come from one model. Remove any partial XL output.
+            release_audio(
+                progress, strict=True, baseline_bytes=guide_baseline,
+                label="Failed XL Turbo guide attempt",
+            )
+            reclaim_cuda_memory()
+            for take in range(takes):
+                for suffix in ("wav", "json"):
+                    try:
+                        (job / f"guide-{take}.{suffix}").unlink()
+                    except FileNotFoundError:
+                        pass
+            progress.set(f"XL Turbo could not sustain inference ({reason}); falling back to standard Turbo")
+            print(
+                f"[Musithera fallback] XL Turbo guide failed: {reason}; using standard ACE Step Turbo",
+                file=sys.stderr, flush=True,
+            )
+            guide_model_name = "acestep-v15-turbo"
+            render_guides(guide_model_name, initial_precision)
+    else:
+        if not local_checkpoint_ready("acestep-v15-xl-turbo"):
+            progress.set("XL Turbo checkpoint is not installed locally; using standard Turbo (downloads disabled)")
+        elif initial_device != "cuda" or setting not in ("auto", "float16"):
+            progress.set("XL Turbo mixed CUDA FP16 placement is unavailable for the selected engine mode; using standard Turbo")
+        render_guides(guide_model_name, initial_precision)
 
     group_ids = [
         hashlib.sha256(path.read_bytes()).hexdigest()[:20]
@@ -1649,10 +1956,9 @@ def run_stem_generation(job, request, setting, takes, seed, stem_steps,
         expected_duration = guide_durations[take]
         for track_index, track in enumerate(tracks):
             progress.set(f"Generating {track.replace('_', ' ')} stem {track_index + 1} of {len(tracks)} · take {take + 1} of {takes}")
+            stem_started = time.perf_counter()
             vocal_track = track in ("vocals", "backing_vocals")
             stem_request = dict(request)
-            # The hidden guide already carries any style-reference influence;
-            # Lego should condition only on this shared guide and the song caption.
             stem_request.pop("reference_audio", None)
             stem_request.update(
                 task_type="lego",
@@ -1664,6 +1970,7 @@ def run_stem_generation(job, request, setting, takes, seed, stem_steps,
                 vocal_language=request.get("vocal_language", "unknown") if vocal_track else "unknown",
                 duration=expected_duration,
                 inference_steps=stem_steps,
+                guidance_scale=stem_guidance,
                 shift=3.0,
                 repainting_start=0.0,
                 repainting_end=-1.0,
@@ -1678,6 +1985,7 @@ def run_stem_generation(job, request, setting, takes, seed, stem_steps,
                 "acestep-v15-base", track_name=track, output_name=audio_name,
                 metadata_name=metadata_name,
             )
+            _append_timing(job, f"Stem {track} total (take {take + 1})", time.perf_counter() - stem_started)
             if abs(rendered_duration - expected_duration) > 0.5:
                 raise RuntimeError(
                     f"ACE Step generated a {track} stem of {rendered_duration:.1f}s for a "
@@ -1695,6 +2003,9 @@ def run_stem_generation(job, request, setting, takes, seed, stem_steps,
                 precision=precision,
                 stability_profile=profile,
                 device=device,
+                stem_mode=stem_mode,
+                stem_steps=stem_steps,
+                stem_guidance_scale=stem_guidance,
             )
             sidecar.write_text(json.dumps(metadata, ensure_ascii=False), encoding="utf-8")
             output_index += 1
@@ -1708,8 +2019,10 @@ def run_stem_generation(job, request, setting, takes, seed, stem_steps,
         "stem_tracks": tracks,
         "stem_count": output_index,
         "stem_groups": group_ids,
+        "stem_mode": stem_mode,
         "stem_steps": stem_steps,
-        "guide_model": "acestep-v15-turbo",
+        "stem_guidance_scale": stem_guidance,
+        "guide_model": guide_model_name,
         "stem_model": "acestep-v15-base",
     }, ensure_ascii=False), encoding="utf-8")
     progress.set(f"Generated {total_stems} independent instrument stems")
@@ -1749,7 +2062,7 @@ def run_source_track(job, request, setting, takes, seed, auto_plan, source, prog
     device, precision = select_precision(setting, cuda, capability)
     total_vram = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory if device == "cuda" else 0
     caption_origin = "manual" if not auto_plan else "request_target"
-    request["inference_steps"] = max(int(request.get("inference_steps", 32)), 32)
+    request["inference_steps"] = int(request.get("inference_steps", 32))
     if mode == "lego":
         request["global_caption"] = request.get("global_caption") or request["caption"]
     group_id = (source or {}).get("stem_group") or hashlib.sha256(source_audio.read_bytes()).hexdigest()[:20]
@@ -1796,7 +2109,11 @@ def run(job, progress):
     source = request.pop("source_metadata", None)
     extension = request.pop("extension", False)
     stem_generation = request.pop("stem_generation", False)
-    stem_steps = request.pop("stem_steps", 32)
+    legacy_stem_steps = request.pop("stem_steps", 32)
+    stem_mode = request.pop("stem_mode", None)
+    if stem_mode is None:
+        stem_mode = "fast" if int(legacy_stem_steps) <= 16 else "quality"
+    stem_steps, stem_guidance = stem_generation_settings(stem_mode)
     selected_track = request.pop("track_name", None)
     if extension and auto_plan and source:
         source = {**source, "lyrics": ""}
@@ -1805,12 +2122,14 @@ def run(job, progress):
             raise ValueError("Stem-native generation applies only to new music compositions.")
         if not 8 <= int(stem_steps) <= 100:
             raise ValueError("Base stem inference steps must be between 8 and 100")
-        run_stem_generation(job, request, setting, takes, seed, int(stem_steps),
+        run_stem_generation(job, request, setting, takes, seed, stem_mode,
                             auto_plan, user_query, source, progress)
         return
     if mode in ("lego", "extract"):
         request["track_name"] = selected_track or ("drums" if mode == "lego" else "vocals")
-        request["inference_steps"] = max(int(stem_steps), 32)
+        request["inference_steps"] = stem_steps
+        request["guidance_scale"] = stem_guidance
+        request["shift"] = 3.0
         run_source_track(job, request, setting, takes, seed, auto_plan, source, progress)
         return
     origin = plan_song(request, user_query, source, progress) if auto_plan else "manual"

@@ -217,8 +217,10 @@ fn settings(ui: &mut Ui, r: &mut Recipe) {
                 .prefix("Seed  "),
         );
         ui.add(DragValue::new(&mut r.steps).range(1..=20).prefix("Guide steps  "));
-        if r.stem_generation || matches!(r.mode.as_str(), "lego" | "extract") {
-            ui.add(DragValue::new(&mut r.stem_steps).range(8..=100).prefix("Stem steps  "));
+        if matches!(r.mode.as_str(), "lego" | "extract") {
+            label(ui, "Stem quality");
+            ui.selectable_value(&mut r.stem_mode, "fast".into(), "Fast");
+            ui.selectable_value(&mut r.stem_mode, "quality".into(), "Quality");
         }
         ui.add(
             DragValue::new(&mut r.shift)
@@ -1178,7 +1180,12 @@ impl Studio {
             }
         });
         if r.mode == "text2music" && r.stem_generation {
-            ui.add(Slider::new(&mut r.stem_steps, 8..=100).text("Base stem quality steps"));
+            ui.horizontal(|ui| {
+                label(ui, "STEM QUALITY");
+                ui.selectable_value(&mut r.stem_mode, "fast".into(), "Fast");
+                ui.selectable_value(&mut r.stem_mode, "quality".into(), "Quality");
+                label(ui, if r.stem_mode == "fast" { "16 steps · CFG off" } else { "32 steps · CFG on" });
+            });
         }
         ui.toggle_value(&mut self.create.settings, "Advanced settings");
         if self.create.settings {

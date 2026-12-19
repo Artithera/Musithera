@@ -43,6 +43,8 @@ pub struct Recipe {
     pub stem_generation: bool,
     #[serde(default = "default_stem_steps")]
     pub stem_steps: u32,
+    #[serde(default = "default_stem_mode")]
+    pub stem_mode: String,
     #[serde(default)]
     pub stem_track: Option<String>,
     #[serde(default)]
@@ -86,13 +88,15 @@ pub struct Recipe {
     pub marked: Option<[f64; 2]>,
 }
 fn default_stem_steps() -> u32 { 32 }
+fn default_stem_mode() -> String { "quality".into() }
 
 impl Default for Recipe {
     fn default() -> Self {
         Self {
             mode: "text2music".into(),
             stem_generation: true,
-            stem_steps: default_stem_steps(),
+            stem_steps: 16,
+            stem_mode: "fast".into(),
             stem_track: None,
             stem_caption: String::new(),
             stem_group: None,

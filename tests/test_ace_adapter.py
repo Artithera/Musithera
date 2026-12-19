@@ -13,7 +13,7 @@ except ImportError:
     torch = None
 
 SOURCE = Path(__file__).resolve().parents[1] / 'src' / 'ace.py'
-FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning', '_mentions_any', '_negates_any', 'plan_stem_tracks', 'stem_track_caption', 'lego_instruction', '_seed_for_stem', 'recovery_profiles', 'lyrics_for_stem', 'profile_needs_decoder_diagnostics', 'ordered_profiles', 'plan_cuda_layer_prefix'}
+FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning', '_mentions_any', '_negates_any', 'plan_stem_tracks', 'stem_track_caption', 'lego_instruction', '_seed_for_stem', 'recovery_profiles', 'lyrics_for_stem', 'profile_needs_decoder_diagnostics', 'ordered_profiles', 'plan_cuda_layer_prefix', 'stem_generation_settings', 'decoder_profile_family', 'decoder_vram_reserve', 'module_tensors_on_device', 'local_checkpoint_ready'}
 
 
 class ProgressLoggingTests(unittest.TestCase):
@@ -62,7 +62,7 @@ class ConditioningTests(unittest.TestCase):
             (isinstance(node, ast.FunctionDef) and node.name in FUNCTIONS) or
             (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in data for t in node.targets))
         ], type_ignores=[])
-        self.ns = {'re': re, 'math': math, 'planner': object(), 'GIB': 1024 ** 3, 'memory': lambda: (32 * 1024 ** 3, 16 * 1024 ** 3), 'release_planner': lambda: None}
+        self.ns = {'re': re, 'math': math, 'planner': object(), 'GIB': 1024 ** 3, 'memory': lambda: (32 * 1024 ** 3, 16 * 1024 ** 3), 'release_planner': lambda: None, 'torch': torch, 'os': __import__('os'), 'Path': Path}
         exec(compile(subset, str(SOURCE), 'exec'), self.ns)
         self.ns['ensure_planner'] = lambda _: True
         self.inference = types.ModuleType('acestep.inference')
@@ -395,6 +395,28 @@ class ConditioningTests(unittest.TestCase):
         count, used = self.ns['plan_cuda_layer_prefix']([100, 200, 300], 1000, 300, 1)
         self.assertEqual((count, used), (1, 100))
 
+    def test_fast_and_quality_stem_modes_select_explicit_inference_parameters(self):
+        select = self.ns['stem_generation_settings']
+        self.assertEqual(select('fast'), (16, 1.0))
+        self.assertEqual(select('quality'), (32, 7.0))
+        with self.assertRaises(ValueError):
+            select('invalid')
+
+    def test_decoder_budget_targets_at_most_seven_gib(self):
+        reserve = self.ns['decoder_vram_reserve']
+        self.assertEqual(reserve(8 * self.ns['GIB'], 0), self.ns['GIB'])
+        self.assertEqual(
+            reserve(8 * self.ns['GIB'], 2 * self.ns['GIB']),
+            2 * self.ns['GIB'] + 512 * 1024 ** 2,
+        )
+        self.assertGreaterEqual(reserve(6 * self.ns['GIB'], 0), int(6 * self.ns['GIB'] * 0.125))
+
+    def test_mixed_profile_family_preserves_precision_identity(self):
+        family = self.ns['decoder_profile_family']
+        self.assertEqual(family('mixed-cpu-fp32:15'), 'mixed-cpu-fp32')
+        self.assertEqual(family('mixed-cpu-fp16:9'), 'mixed-cpu-fp16')
+        self.assertEqual(family('native'), 'native')
+
     def test_pascal_turbo_tasks_keep_guarded_lyric_recovery(self):
         self.assertEqual(
             self.ns['recovery_profiles'](
@@ -481,6 +503,23 @@ class DecoderDiagnosticsTests(unittest.TestCase):
             self.assertEqual(len(layer[1]._forward_hooks), 0)
         self.assertEqual(len(decoder.output._forward_hooks), 0)
 
+
+
+@unittest.skipIf(torch is None, "PyTorch is required for planner residency tests")
+class PlannerResidencyTests(unittest.TestCase):
+    def test_module_residency_checks_all_parameters_and_buffers(self):
+        tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
+        node = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == 'module_tensors_on_device'
+        )
+        namespace = {'torch': torch}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), 'exec'), namespace)
+        module = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.LayerNorm(4))
+        self.assertTrue(namespace['module_tensors_on_device'](module, 'cpu'))
+        module.register_buffer('test_buffer', torch.ones(1))
+        self.assertTrue(namespace['module_tensors_on_device'](module, 'cpu'))
+        self.assertFalse(namespace['module_tensors_on_device'](object(), 'cpu'))
 
 
 @unittest.skipIf(torch is None, "PyTorch is required for mixed decoder tests")

@@ -296,10 +296,12 @@ pub fn generate(
             "This task requires the optional ACE Step 1.5 Base checkpoint at checkpoints/acestep-v15-base/. Disable stem generation to use the existing stereo workflow.");
     }
     r.stem_generation = stem_generation;
+    r.stem_steps = if r.stem_mode == "fast" { 16 } else { 32 };
     ensure!(
         (1..=4).contains(&r.takes)
             && (1..=20).contains(&r.steps)
             && (8..=100).contains(&r.stem_steps)
+            && matches!(r.stem_mode.as_str(), "fast" | "quality")
             && (10..=240).contains(&r.duration)
             && r.seed <= 2147483647_u32.saturating_sub(r.takes.saturating_sub(1))
             && (0.0..=1.).contains(&r.strength)
@@ -370,7 +372,7 @@ pub fn generate(
     let source_recipe = clip.and_then(|c| p.assets.get(c.asset)).and_then(|a| a.recipe.as_ref());
     let payload = serde_json::json!({
         "task_type":if r.mode == "extend" { "repaint" } else { r.mode.as_str() },
-        "stem_generation":stem_generation,"stem_steps":r.stem_steps,
+        "stem_generation":stem_generation,"stem_mode":r.stem_mode,"stem_steps":r.stem_steps,
         "track_name":r.stem_track.as_deref().unwrap_or(if r.mode == "extract" { "vocals" } else { "drums" }),
         "extension":r.mode == "extend","caption":r.prompt,"instrumental":r.instrumental,
         "bpm":if r.auto_bpm { None } else { Some(r.bpm) },
