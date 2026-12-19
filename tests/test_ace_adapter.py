@@ -510,14 +510,14 @@ class RenderRecoveryTests(unittest.TestCase):
             ),
             'decoder_layer_index': lambda message: (
                 int(match.group(1)) if (match := re.search(
-                    r"diffusion decoder[.]layers[.](\\d+)", str(message)
+                    r"diffusion decoder[.]layers[.](\d+)", str(message)
                 )) else None
             ),
             'render_take': render_take,
             'write_profile': lambda *_args: None,
             'release_audio': lambda: None,
             'audio_handler': types.SimpleNamespace(musithera_applied_profile='native'),
-            'numerical_failure': lambda message: 'nan or inf latent' in message.casefold(),
+            'numerical_failure': lambda message: ('nan or inf latent' in message.casefold() or 'non-finite' in message.casefold()),
             'traceback': traceback,
             'sys': sys,
         }
