@@ -679,7 +679,9 @@ def fallback_remix_caption(target, source_caption=""):
     source_caption = str(source_caption or "").strip()
     suffix = ("Build a cohesive arrangement with distinct, complementary musical parts "
               "and balanced dynamics, keeping the mix clear and controlled.")
-    if source_caption:
+    target_genres = {genre for genre, aliases in REMIX_GENRES.items() if style_mentions(target, aliases)}
+    source_genres = {genre for genre, aliases in REMIX_GENRES.items() if style_mentions(source_caption, aliases)}
+    if source_caption and (not target_genres or source_genres.issubset(target_genres)):
         prefix = "Source style: " + bounded_text(source_caption, 180) + ". "
         if len(prefix) + len(target) <= 512:
             target = prefix + target

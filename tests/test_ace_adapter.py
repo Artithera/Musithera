@@ -174,6 +174,12 @@ class ConditioningTests(unittest.TestCase):
         long_target = "Keep every requested musical detail " + "without changing it " * 30
         self.assertEqual(self.ns["fallback_remix_caption"](long_target, "A warm jazz recording."), long_target)
 
+        changed_genre = self.ns["fallback_remix_caption"](
+            "Dark techno with deep bass", "A warm jazz recording with piano."
+        )
+        self.assertIn("Dark techno", changed_genre)
+        self.assertNotIn("jazz", changed_genre.lower())
+
     def test_source_analysis_failure_keeps_request_usable(self):
         messages = []
         progress = types.SimpleNamespace(set=messages.append)
