@@ -7,6 +7,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+try:
+    import torch
+except ImportError:
+    torch = None
+
 SOURCE = Path(__file__).resolve().parents[1] / 'src' / 'ace.py'
 FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning', '_mentions_any', '_negates_any', 'plan_stem_tracks', 'stem_track_caption', 'lego_instruction', '_seed_for_stem', 'recovery_profiles', 'lyrics_for_stem', 'decoder_layer_index', 'profile_needs_decoder_diagnostics'}
 
@@ -382,10 +387,10 @@ class ConditioningTests(unittest.TestCase):
         self.assertEqual(parse('Non-finite tensor at diffusion decoder step'), None)
         self.assertEqual(parse('Non-finite tensor at lyric encoder'), None)
 
-    def test_selective_fp32_retry_keeps_nested_decoder_diagnostics(self):
+    def test_cpu_decoder_tail_retry_keeps_nested_decoder_diagnostics(self):
         needs_diagnostics = self.ns['profile_needs_decoder_diagnostics']
         self.assertTrue(needs_diagnostics('lyric-tail'))
-        self.assertTrue(needs_diagnostics('decoder-layer-fp32:20'))
+        self.assertTrue(needs_diagnostics('decoder-tail-cpu-fp32:20'))
         self.assertFalse(needs_diagnostics('lyric-full'))
         self.assertFalse(needs_diagnostics('native'))
 
@@ -421,6 +426,82 @@ class ConditioningTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.ns['explicit_duration']('Duration: 5 minutes')
 
+
+
+@unittest.skipIf(torch is None, "PyTorch is required for decoder offload tests")
+class DecoderCpuTailTests(unittest.TestCase):
+    def test_tail_stays_fp32_between_layers_until_final_cuda_boundary(self):
+        tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
+        wanted = {'_map_tensors_to_device_dtype', 'install_decoder_cpu_tail'}
+        nodes = [
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in wanted
+        ]
+        namespace = {'torch': torch, 'threading': __import__('threading')}
+        exec(
+            compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), 'exec'),
+            namespace,
+        )
+
+        class AceStepDiTLayer(torch.nn.Module):
+            def __init__(self, multiplier):
+                super().__init__()
+                self.multiplier = torch.nn.Parameter(torch.tensor(multiplier, dtype=torch.float16))
+
+            def forward(self, hidden_states, *args, **kwargs):
+                return (hidden_states * self.multiplier,)
+
+        class PassThrough(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = torch.nn.Parameter(torch.ones((), dtype=torch.float16))
+
+            def forward(self, hidden_states):
+                return hidden_states * self.weight
+
+        class Decoder(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = torch.nn.ModuleList([
+                    AceStepDiTLayer(1.0),
+                    AceStepDiTLayer(2.0),
+                    AceStepDiTLayer(0.5),
+                ])
+                self.norm_out = PassThrough()
+                self.proj_out = PassThrough()
+
+            def forward(self, hidden_states):
+                for layer in self.layers:
+                    hidden_states = layer(hidden_states)[0]
+                return self.proj_out(self.norm_out(hidden_states)), None
+
+        class Model(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.decoder = Decoder()
+
+        handler = types.SimpleNamespace(
+            model=Model(),
+            device='cpu',
+            dtype=torch.float16,
+        )
+        self.assertTrue(namespace['install_decoder_cpu_tail'](handler, 1))
+
+        decoder = handler.model.decoder
+        self.assertEqual(decoder.layers[0].multiplier.dtype, torch.float16)
+        self.assertEqual(decoder.layers[1].multiplier.dtype, torch.float32)
+        self.assertEqual(decoder.layers[2].multiplier.dtype, torch.float32)
+        self.assertEqual(decoder.norm_out.weight.dtype, torch.float32)
+        self.assertEqual(decoder.proj_out.weight.dtype, torch.float32)
+
+        # Layer 1 creates 80,000, outside FP16's finite range. Layer 2 brings
+        # it back to 40,000; the intermediate must therefore remain CPU FP32.
+        result, _cache = decoder(torch.tensor([[40000.0]], dtype=torch.float16))
+        self.assertEqual(result.dtype, torch.float16)
+        self.assertTrue(torch.isfinite(result).all().item())
+        self.assertAlmostEqual(result.item(), 40000.0, delta=64.0)
+        self.assertTrue(namespace['install_decoder_cpu_tail'](handler, 1))
+        self.assertFalse(namespace['install_decoder_cpu_tail'](handler, 2))
 
 
 class RenderTakeDurationTests(unittest.TestCase):
@@ -596,15 +677,15 @@ class RenderRecoveryTests(unittest.TestCase):
         self.assertIn('RuntimeError: Generation produced NaN or Inf latents', log)
         self.assertTrue(any('NaN or Inf latents' in message for message in progress))
 
-    def test_decoder_nonfinite_retries_the_failing_layer_in_fp32(self):
+    def test_decoder_nonfinite_retries_with_cpu_fp32_decoder_tail(self):
         result, devices, profiles, _log, progress = self.invoke(
             [('cuda', 'float16', 'lyric-tail'), ('cpu', 'float32', 'native')],
             'Non-finite tensor at diffusion decoder.layers.7.mlp (shape=(2, 500, 64))',
         )
         self.assertEqual(result, (30.0, 'cuda', 'float16', 'native'))
         self.assertEqual(devices, ['cuda', 'cuda'])
-        self.assertEqual(profiles, ['lyric-tail', 'decoder-layer-fp32:7'])
-        self.assertTrue(any('Loaded decoder-layer-fp32:7' in message for message in progress))
+        self.assertEqual(profiles, ['lyric-tail', 'decoder-tail-cpu-fp32:7'])
+        self.assertTrue(any('Loaded decoder-tail-cpu-fp32:7' in message for message in progress))
 
     def test_cuda_oom_skips_wider_gpu_retry(self):
         result, devices, _profiles, _log, _progress = self.invoke(
