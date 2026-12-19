@@ -13,7 +13,7 @@ except ImportError:
     torch = None
 
 SOURCE = Path(__file__).resolve().parents[1] / 'src' / 'ace.py'
-FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning', '_mentions_any', '_negates_any', 'plan_stem_tracks', 'stem_track_caption', 'lego_instruction', '_seed_for_stem', 'recovery_profiles', 'lyrics_for_stem', 'profile_needs_decoder_diagnostics'}
+FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning', '_mentions_any', '_negates_any', 'plan_stem_tracks', 'stem_track_caption', 'lego_instruction', '_seed_for_stem', 'recovery_profiles', 'lyrics_for_stem', 'profile_needs_decoder_diagnostics', 'ordered_profiles'}
 
 
 class ProgressLoggingTests(unittest.TestCase):
@@ -363,6 +363,16 @@ class ConditioningTests(unittest.TestCase):
             request['duration'] = 600.1
             with self.subTest(task=task), self.assertRaises(ValueError):
                 validate(request)
+
+    def test_cached_cpu_profile_is_used_only_when_permitted(self):
+        profiles = [
+            ('cuda', 'float32', 'native'),
+            ('cpu', 'float32', 'native'),
+        ]
+        cached = ['cpu', 'float32', 'native']
+        order = self.ns['ordered_profiles']
+        self.assertEqual(order(profiles, cached), profiles)
+        self.assertEqual(order(profiles, cached, allow_cpu=True), [profiles[1]])
 
     def test_pascal_base_stem_tasks_start_with_cuda_fp32_then_cpu_fp32(self):
         expected = [

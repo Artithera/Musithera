@@ -817,13 +817,16 @@ def read_profiles():
     return {}
 
 
-def write_profile(key, profile):
+def write_profile(key, profile, allow_cpu=False):
     path = os.environ.get("MUSITHERA_PROFILE_CACHE")
     if not path or not key:
         return
     data = read_profiles()
     data.pop(key, None)
-    if profile and profile[0] == "cuda":
+    if profile and (
+        profile[0] == "cuda"
+        or (allow_cpu and profile == ("cpu", "float32", "native"))
+    ):
         data[key] = list(profile)
     file = Path(path)
     temp = file.with_suffix(".tmp")
@@ -831,13 +834,14 @@ def write_profile(key, profile):
         temp.write_text(json.dumps(dict(list(data.items())[-64:])), encoding="utf-8")
         os.replace(temp, file)
     except OSError as exc:
-        print(f"Could not save GPU profile: {exc}", file=sys.stderr)
+        print(f"Could not save inference profile: {exc}", file=sys.stderr)
 
 
-def ordered_profiles(profiles, cached):
-    # Prefer a successful GPU configuration; never make CPU the learned default.
+def ordered_profiles(profiles, cached, allow_cpu=False):
+    # Use a cached CPU fallback only for workloads that explicitly permit it.
     for i, profile in enumerate(profiles):
-        if profile[0] == "cuda" and list(profile) == cached:
+        preferred_backend = profile[0] == "cuda" or (allow_cpu and profile[0] == "cpu")
+        if preferred_backend and list(profile) == cached:
             return profiles[i:]
     return profiles
 
@@ -1037,12 +1041,10 @@ def render_with_recovery(job, request, mode, seed, index, total, progress, setti
         and capability[0] < 8 and mode in ("lego", "extract", "complete")
     )
     recovery_enabled = setting == "auto" or pascal_base_task
-    key = profile_key(request, capability, total_vram, model_name) if setting == "auto" and initial_device == "cuda" else None
-    if setting == "auto":
+    key = profile_key(request, capability, total_vram, model_name) if initial_device == "cuda" and (setting == "auto" or pascal_base_task) else None
+    if setting == "auto" or pascal_base_task:
         cached = read_profiles().get(key)
-        profiles = ordered_profiles(profiles, cached)
-    elif pascal_base_task:
-        profiles = profiles[:2]
+        profiles = ordered_profiles(profiles, cached, allow_cpu=pascal_base_task)
     else:
         profiles = profiles[:1]
     last_error = None
@@ -1053,10 +1055,10 @@ def render_with_recovery(job, request, mode, seed, index, total, progress, setti
             load_audio_model(device, precision, progress, profile, model_name)
             duration = render_take(job, request, mode, seed, index, total, progress,
                                    track_name, output_name, metadata_name)
-            if (device == "cuda" and key
+            if (key and (device == "cuda" or pascal_base_task)
                     and profile in ("native", "lyric-tail", "lyric-full")
                     and audio_handler.musithera_applied_profile == profile):
-                write_profile(key, (device, precision, profile))
+                write_profile(key, (device, precision, profile), allow_cpu=pascal_base_task)
             return duration, device, precision, audio_handler.musithera_applied_profile
         except Exception as exc:
             message = str(exc)
