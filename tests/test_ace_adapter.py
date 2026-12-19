@@ -428,8 +428,6 @@ class ConditioningTests(unittest.TestCase):
 
 
 
-@unittest.skipIf(torch is None, "PyTorch is required for decoder offload tests")
-
 @unittest.skipIf(torch is None, "PyTorch is required for decoder diagnostics tests")
 class DecoderDiagnosticsTests(unittest.TestCase):
     def test_diagnostics_hook_only_transformer_layer_boundaries(self):
@@ -465,6 +463,7 @@ class DecoderDiagnosticsTests(unittest.TestCase):
         self.assertEqual(len(decoder.output._forward_hooks), 0)
 
 
+@unittest.skipIf(torch is None, "PyTorch is required for decoder offload tests")
 class DecoderCpuLayerTests(unittest.TestCase):
     def test_only_failing_layer_uses_cpu_and_tail_stays_fp32(self):
         tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
@@ -709,7 +708,7 @@ class RenderRecoveryTests(unittest.TestCase):
         self.assertIn('RuntimeError: Generation produced NaN or Inf latents', log)
         self.assertTrue(any('NaN or Inf latents' in message for message in progress))
 
-    def test_decoder_nonfinite_retries_with_cpu_fp32_decoder_tail(self):
+    def test_decoder_nonfinite_retries_with_cpu_fp32_decoder_layer(self):
         result, devices, profiles, _log, progress = self.invoke(
             [('cuda', 'float16', 'lyric-tail'), ('cpu', 'float32', 'native')],
             'Non-finite tensor at diffusion decoder.layers.7.mlp (shape=(2, 500, 64))',
