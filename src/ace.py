@@ -747,10 +747,9 @@ def install_finite_boundaries(handler):
 def recovery_profiles(device, precision, capability, total_vram, task_type=None):
     if device != "cuda":
         return [(device, precision, "native")]
-    # Base/Lego uses the same FP16 lyric encoder on Pascal as Turbo. Try the
-    # narrow projection guard first, then the full encoder guard if needed.
-    # Checkpoint layouts without the recognized encoder safely fall through
-    # to CPU FP32 rather than modifying unknown modules.
+    # Base/Lego can use the same guarded lyric encoder on compatible
+    # checkpoint layouts. Try the narrow projection guard first, then the
+    # full encoder guard if needed; never patch an unrecognized module.
     legacy = capability is not None and capability[0] < 8 and precision == "float16"
     if legacy:
         # The first attempt is already guarded. The wider encoder-only
