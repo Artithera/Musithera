@@ -51,6 +51,9 @@ class Progress:
             # Append every distinct stage. Ignore incomplete lines until flushed.
             with (self.job / "progress.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(message, ensure_ascii=False) + "\n")
+            # Rust redirects worker stderr to the persistent runtime.log.
+            # Keep diagnostics available after the temporary job directory is removed.
+            print(f"[Musithera progress] {message}", file=sys.stderr, flush=True)
 
     def model_stage(self, _estimate=None, desc=None, **_kwargs):
         # The upstream diffusion callback can report estimated percentages.

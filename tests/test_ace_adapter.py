@@ -11,6 +11,45 @@ SOURCE = Path(__file__).resolve().parents[1] / 'src' / 'ace.py'
 FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning', '_mentions_any', '_negates_any', 'plan_stem_tracks', 'stem_track_caption', 'lego_instruction', '_seed_for_stem', 'recovery_profiles', 'lyrics_for_stem', 'decoder_layer_index'}
 
 
+class ProgressLoggingTests(unittest.TestCase):
+    def test_progress_messages_are_emitted_to_persistent_log_stream(self):
+        import contextlib
+        import io
+        import json
+        import tempfile
+        import threading
+        import time
+
+        tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
+        progress_class = next(
+            node for node in tree.body
+            if isinstance(node, ast.ClassDef) and node.name == 'Progress'
+        )
+        namespace = {'json': json, 'sys': sys, 'threading': threading, 'time': time}
+        exec(
+            compile(ast.Module(body=[progress_class], type_ignores=[]), str(SOURCE), 'exec'),
+            namespace,
+        )
+
+        message = 'Selective FP32 diffusion layer 20 active'
+        with tempfile.TemporaryDirectory() as directory:
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                progress = namespace['Progress'](Path(directory))
+                progress.set(message)
+                progress.set(message)
+
+            events = [
+                json.loads(line)
+                for line in (Path(directory) / 'progress.jsonl').read_text(encoding='utf-8').splitlines()
+            ]
+            self.assertEqual(events, [message])
+            self.assertEqual(
+                stderr.getvalue(),
+                f'[Musithera progress] {message}\\n',
+            )
+
+
 class ConditioningTests(unittest.TestCase):
     def setUp(self):
         source = SOURCE.read_text(encoding='utf-8')
