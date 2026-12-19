@@ -387,10 +387,10 @@ class ConditioningTests(unittest.TestCase):
         self.assertEqual(parse('Non-finite tensor at diffusion decoder step'), None)
         self.assertEqual(parse('Non-finite tensor at lyric encoder'), None)
 
-    def test_cpu_decoder_tail_retry_keeps_nested_decoder_diagnostics(self):
+    def test_only_initial_cuda_attempt_uses_decoder_diagnostics(self):
         needs_diagnostics = self.ns['profile_needs_decoder_diagnostics']
         self.assertTrue(needs_diagnostics('lyric-tail'))
-        self.assertTrue(needs_diagnostics('decoder-tail-cpu-fp32:20'))
+        self.assertFalse(needs_diagnostics('decoder-tail-cpu-fp32:20'))
         self.assertFalse(needs_diagnostics('lyric-full'))
         self.assertFalse(needs_diagnostics('native'))
 
@@ -429,6 +429,42 @@ class ConditioningTests(unittest.TestCase):
 
 
 @unittest.skipIf(torch is None, "PyTorch is required for decoder offload tests")
+
+@unittest.skipIf(torch is None, "PyTorch is required for decoder diagnostics tests")
+class DecoderDiagnosticsTests(unittest.TestCase):
+    def test_diagnostics_hook_only_transformer_layer_boundaries(self):
+        tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
+        node = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == 'install_finite_boundaries'
+        )
+        namespace = {'torch': torch, 'check_finite': lambda *_: None}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), 'exec'), namespace)
+
+        class Decoder(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = torch.nn.ModuleList([
+                    torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.ReLU()),
+                    torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.ReLU()),
+                ])
+                self.output = torch.nn.Linear(2, 2)
+
+        decoder = Decoder()
+        handler = types.SimpleNamespace(
+            model=types.SimpleNamespace(decoder=decoder, encoder=None),
+            text_encoder=None,
+        )
+        namespace['install_finite_boundaries'](handler, decoder_diagnostics=True)
+
+        self.assertEqual(len(decoder._forward_hooks), 1)
+        for layer in decoder.layers:
+            self.assertEqual(len(layer._forward_hooks), 1)
+            self.assertEqual(len(layer[0]._forward_hooks), 0)
+            self.assertEqual(len(layer[1]._forward_hooks), 0)
+        self.assertEqual(len(decoder.output._forward_hooks), 0)
+
+
 class DecoderCpuTailTests(unittest.TestCase):
     def test_tail_stays_fp32_between_layers_until_final_cuda_boundary(self):
         tree = ast.parse(SOURCE.read_text(encoding='utf-8'))

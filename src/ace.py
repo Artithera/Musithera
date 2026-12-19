@@ -747,9 +747,13 @@ def install_finite_boundaries(handler, decoder_diagnostics=False):
     decoder = getattr(model, "decoder", None)
     if isinstance(decoder, torch.nn.Module):
         if decoder_diagnostics:
-            for name, module in decoder.named_modules():
-                if name:
-                    module.register_forward_hook(hook(f"diffusion decoder.{name}"))
+            # Validate each transformer block boundary, not every internal
+            # operation. Each check synchronizes CUDA; nested hooks made every
+            # diffusion step pay hundreds of synchronization points.
+            layers = getattr(decoder, "layers", None)
+            if isinstance(layers, torch.nn.ModuleList):
+                for index, layer in enumerate(layers):
+                    layer.register_forward_hook(hook(f"diffusion decoder.layers.{index}"))
         decoder.register_forward_hook(hook("diffusion decoder step"))
 
 
@@ -881,7 +885,7 @@ def decoder_layer_index(message):
 
 
 def profile_needs_decoder_diagnostics(profile):
-    return profile == "lyric-tail" or profile.startswith("decoder-tail-cpu-fp32:")
+    return profile == "lyric-tail"
 
 
 def recovery_profiles(device, precision, capability, total_vram, task_type=None):
