@@ -8,14 +8,18 @@ from pathlib import Path
 from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1] / 'src' / 'ace.py'
-FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', 'style_tokens', 'faithful_target_caption', 'valid_bpm', 'validate_conditioning'}
+FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', 'style_tokens', 'faithful_target_caption', 'style_mentions', 'style_negates', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning'}
 
 
 class ConditioningTests(unittest.TestCase):
     def setUp(self):
         source = SOURCE.read_text(encoding='utf-8')
         tree = ast.parse(source)
-        subset = ast.Module(body=[node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in FUNCTIONS], type_ignores=[])
+        data = {'REMIX_CONCEPTS', 'REMIX_GENRES'}
+        subset = ast.Module(body=[node for node in tree.body if
+            (isinstance(node, ast.FunctionDef) and node.name in FUNCTIONS) or
+            (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in data for t in node.targets))
+        ], type_ignores=[])
         self.ns = {'re': re, 'math': math, 'planner': object(), 'GIB': 1024 ** 3, 'memory': lambda: (32 * 1024 ** 3, 16 * 1024 ** 3), 'release_planner': lambda: None}
         exec(compile(subset, str(SOURCE), 'exec'), self.ns)
         self.ns['ensure_planner'] = lambda _: True
@@ -28,7 +32,7 @@ class ConditioningTests(unittest.TestCase):
         self.progress = types.SimpleNamespace(set=lambda *_: None)
 
     def result(self, **kw):
-        values = dict(success=True, caption='Atmospheric glitch hop, syncopated drums and deep bass', lyrics='New invented words', instrumental=False, bpm=115, duration=30, keyscale='C Major', language='en', timesignature='4', error=None, status_message='')
+        values = dict(success=True, caption='A cohesive, atmospheric reinterpretation with deeper bass, fuller percussion and powerful, clearly layered guitars.', lyrics='New invented words', instrumental=False, bpm=115, duration=30, keyscale='C Major', language='en', timesignature='4', error=None, status_message='')
         values.update(kw)
         return types.SimpleNamespace(**values)
 
@@ -40,15 +44,16 @@ class ConditioningTests(unittest.TestCase):
         self.ns['validate_conditioning'](request)
         return result
 
-    def test_cover_preserves_full_length_and_unknown_metadata(self):
+    def test_cover_accepts_semantic_expansion_and_preserves_metadata(self):
         r = self.request()
-        self.assertEqual(self.plan(r), 'request_target')
+        self.assertEqual(self.plan(r), 'formatted')
         self.assertEqual(r['duration'], 300)
         self.assertIsNone(r['bpm'])
         self.assertEqual(r['keyscale'], '')
         self.assertFalse(r['instrumental'])
         self.assertEqual(r['lyrics'], '')
-        self.assertIn('richer bass', r['caption'].lower())
+        self.assertIn('deeper bass', r['caption'].lower())
+        self.assertIn('percussion', r['caption'].lower())
 
     def test_known_source_lyrics_preserved(self):
         r = self.request()
@@ -70,7 +75,7 @@ class ConditioningTests(unittest.TestCase):
         self.assertEqual((r['duration'], r['bpm'], r['keyscale']), (180, 140, 'D Major'))
         self.assertTrue(r['instrumental'])
 
-    def test_target_direction_preserved(self):
+    def test_target_direction_and_preservation_requirements_survive(self):
         r = self.request()
         query = ("Remix the entire song into an atmospheric melodic glitch hop track. "
                  "Preserve the recognizable melodies and musical progression while introducing richer bass and modern sound design.")
@@ -85,36 +90,53 @@ class ConditioningTests(unittest.TestCase):
         seen = []
         def formatter(_, caption, lyrics, **kwargs):
             seen.append((caption, lyrics, kwargs))
-            return self.result(caption='Country acoustic folk with banjo')
+            return self.result(caption='A dark, driving techno arrangement with deeper sub-bass.')
         self.inference.format_sample = formatter
         self.plan(r, 'Remix the entire song into dark techno with deep bass',
                   dict(caption='Acoustic folk', instrumental=False, lyrics='Country words', language='en'))
         self.assertEqual(seen[0][0], 'Dark techno with deep bass')
         self.assertEqual(seen[0][1], '')
-        self.assertEqual(r['caption'], 'Dark techno with deep bass')
+        self.assertIn('driving techno', r['caption'])
         self.assertEqual(r['lyrics'], 'Country words')
 
-    def test_contradiction_or_omission_rejected(self):
-        target = 'Dark techno with deep bass and no vocals'
-        for bad in ['Dark techno with vocals and deep bass', 'Dark techno',
-                    'Dark techno with deep bass and no vocals, acoustic country',
-                    'No dark techno with deep bass and vocals',
-                    'Dark techno with deep bass and no, vocals']:
-            with self.subTest(bad=bad):
-                self.assertFalse(self.ns['faithful_target_caption'](bad, target))
-        self.assertTrue(self.ns['faithful_target_caption']('Dark techno with deep bass and no vocals.', target))
+    def test_semantic_constraints_reject_genre_drift_and_missing_requirements(self):
+        target = 'Dark techno with deep bass, punchy drums and no vocals'
+        valid = ('A dark, driving techno arrangement with deep sub-bass, '
+                 'punchy syncopated drums and an instrumental, vocal-free mix.')
+        self.assertTrue(self.ns['remix_caption_honors_request'](valid, target, instrumental=True))
+        self.assertFalse(self.ns['remix_caption_honors_request'](
+            'A dark orchestral rock arrangement with deep bass and punchy drums.', target, instrumental=True))
+        self.assertFalse(self.ns['remix_caption_honors_request'](
+            'A dark, driving techno arrangement with deep sub-bass and no vocals.', target, instrumental=True))
+        self.assertFalse(self.ns['remix_caption_honors_request'](
+            'A dark, driving techno arrangement with deep sub-bass, punchy drums and expressive vocals.', target))
 
-    def test_faithful_surface_reformat_accepted(self):
+    def test_semantic_expansion_accepts_synonyms_and_mood_paraphrases(self):
+        target = 'A grandiose remix with more percussion, bass and guitar'
+        candidate = ('An epic, monumental reinterpretation with fuller drums, '
+                     'deeper low end and prominent electric guitars.')
+        self.assertTrue(self.ns['remix_caption_honors_request'](candidate, target))
+
+    def test_fallback_is_structured_and_never_truncates_user_constraints(self):
+        fallback = self.ns['fallback_remix_caption']('More percussion, more bass and more guitar')
+        self.assertIn('More percussion, more bass and more guitar', fallback)
+        self.assertIn('balanced dynamics', fallback)
+        long_target = 'dark techno ' + 'deep bass ' * 50
+        self.assertEqual(self.ns['fallback_remix_caption'](long_target), long_target)
+
+    def test_semantic_expansion_is_accepted_without_word_for_word_identity(self):
         r = self.request()
-        self.inference.format_sample = lambda *a, **kw: self.result(caption='Richer bass.')
+        expanded = 'A richer bass arrangement with fuller percussion.'
+        self.inference.format_sample = lambda *a, **kw: self.result(caption=expanded)
         self.assertEqual(self.plan(r), 'formatted')
-        self.assertEqual(r['caption'], 'Richer bass.')
+        self.assertEqual(r['caption'], expanded)
 
     def test_missing_planner_source_fallback(self):
         self.ns['ensure_planner'] = lambda _: False
         r = self.request()
         self.assertEqual(self.plan(r), 'request_target')
-        self.assertEqual(r['caption'], 'Richer bass')
+        self.assertIn('Richer bass', r['caption'])
+        self.assertIn('balanced dynamics', r['caption'])
         self.assertEqual(r['duration'], 300)
         with self.assertRaises(RuntimeError):
             self.plan(self.request('text2music', 30))
@@ -125,11 +147,13 @@ class ConditioningTests(unittest.TestCase):
         self.inference.format_sample = fail
         r = self.request()
         self.assertEqual(self.plan(r), 'request_target')
-        self.assertEqual(r['caption'], 'Richer bass')
+        self.assertIn('Richer bass', r['caption'])
+        self.assertIn('balanced dynamics', r['caption'])
         self.ns['ensure_planner'] = fail
         r = self.request()
         self.assertEqual(self.plan(r), 'request_target')
-        self.assertEqual(r['caption'], 'Richer bass')
+        self.assertIn('Richer bass', r['caption'])
+        self.assertIn('balanced dynamics', r['caption'])
 
     def test_long_target_not_silently_truncated(self):
         with self.assertRaises(ValueError):

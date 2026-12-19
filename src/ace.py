@@ -190,22 +190,26 @@ def ensure_planner(progress):
 
 
 def target_style(query):
-    """Remove only explicit source-operation boilerplate, never musical constraints."""
-    target = " ".join(query.split()).strip()
+    """Turn a conversational transformation request into a concise target brief."""
+    original = " ".join(str(query or "").split()).strip()
+    target = original
     target = re.sub(
         r"^(?:please\s+)?(?:remix|transform|convert|rework|reimagine)\s+"
         r"(?:(?:the|this|my|that|original|entire|whole|full|source|attached)\s+)*"
-        r"(?:song|track|recording|audio|composition|piece)\s+(?:into|as|with)\s+",
+        r"(?:song|track|recording|audio|composition|piece)\s+(?:into|as|with|by)\s+",
         "", target, flags=re.I)
-    if target != " ".join(query.split()).strip():
-        target = re.sub(r"^an?\s+", "", target, flags=re.I)
-    # Convert common preservation wording without removing the preservation itself.
+    target = re.sub(
+        r"^(?:please\s+)?(?:make|turn|give)\s+(?:(?:it|the\s+song|this\s+track|the\s+track|the\s+mix)\s+)",
+        "", target, flags=re.I)
+    target = re.sub(r"^(?:please\s+)?(?:i\s+want|i'd\s+like|can\s+you|could\s+you)\s+", "", target, flags=re.I)
+    target = re.sub(r"^an?\s+", "", target, flags=re.I)
     target = re.sub(r"(?<=\.\s)Preserve\s+", "Preserved ", target, flags=re.I)
     target = re.sub(r"\bwhile introducing\b", "with", target, flags=re.I)
+    target = target.strip(" ,")
     if target:
         target = target[0].upper() + target[1:]
     else:
-        target = query.strip()
+        target = original
     if not target or len(target) > 512:
         raise ValueError("The complete remix or repaint direction must fit within 512 characters. Shorten the request without removing musical requirements.")
     return target
@@ -228,14 +232,111 @@ def style_tokens(text):
     return tuple(aliases.get(word, word) for word in words)
 
 
-def faithful_target_caption(candidate, target):
-    candidate = str(candidate or "").strip()
-    if not candidate or len(candidate) > 512:
+REMIX_CONCEPTS = {
+    "percussion": ("percussion", "percussionny", "percussiony", "drums", "drum kit", "drumkit"),
+    "bass": ("bass", "sub bass", "sub-bass", "808", "low end", "low-end"),
+    "guitar": ("guitar", "guitars"),
+    "synth": ("synth", "synths", "synthesizer", "synthesizers"),
+    "piano": ("piano", "pianos", "keyboard", "keyboards"),
+    "strings": ("strings", "string section", "violin", "viola", "cello"),
+    "brass": ("brass", "trumpet", "trombone", "horn section"),
+    "woodwind": ("woodwind", "flute", "clarinet", "oboe", "saxophone", "sax"),
+    "organ": ("organ", "hammond"),
+    "choir": ("choir", "choral", "backing vocals"),
+    "melody": ("melody", "melodies", "melodic", "lead motif", "main theme"),
+    "harmony": ("harmony", "harmonies", "harmonic", "chords", "chord progression"),
+    "rhythm": ("rhythm", "rhythmic", "groove", "beat", "syncopation"),
+    "grandiosity": ("grandiose", "grandiosity", "epic", "majestic", "monumental", "anthemic", "triumphant"),
+    "cinematic": ("cinematic", "soundtrack-like", "film score"),
+    "ambient": ("ambient", "atmospheric", "textural"),
+    "distortion": ("distortion", "distorted", "saturated", "overdrive", "fuzz"),
+    "dynamic range": ("dynamic", "dynamics", "build", "crescendo", "impact"),
+    "spatial production": ("spacious", "wide", "stereo", "reverb", "roomy", "expansive"),
+}
+
+REMIX_GENRES = {
+    "ambient": ("ambient",),
+    "breakbeat": ("breakbeat",),
+    "classical": ("classical",),
+    "country": ("country",),
+    "disco": ("disco",),
+    "drum and bass": ("drum and bass", "drum & bass", "dnb"),
+    "dubstep": ("dubstep",),
+    "electronic": ("electronic", "electronica", "edm"),
+    "folk": ("folk",),
+    "funk": ("funk",),
+    "glitch hop": ("glitch hop", "glitch-hop"),
+    "gospel": ("gospel",),
+    "hip hop": ("hip hop", "hip-hop", "rap"),
+    "house": ("house",),
+    "indie": ("indie",),
+    "jazz": ("jazz",),
+    "latin": ("latin",),
+    "metal": ("metal",),
+    "pop": ("pop",),
+    "punk": ("punk",),
+    "reggae": ("reggae",),
+    "reggaeton": ("reggaeton",),
+    "rock": ("rock",),
+    "soul": ("soul", "r&b", "r and b"),
+    "synthwave": ("synthwave",),
+    "techno": ("techno",),
+    "trance": ("trance",),
+    "trap": ("trap",),
+}
+
+def _style_normalize(text):
+    return " " + re.sub(r"[^a-z0-9+#]+", " ", str(text or "").casefold()).strip() + " "
+
+def style_mentions(text, aliases):
+    normalized = _style_normalize(text)
+    return any(" " + _style_normalize(alias).strip() + " " in normalized for alias in aliases)
+
+def style_negates(text, aliases):
+    alternatives = "|".join(re.escape(" ".join(alias.casefold().split())) for alias in aliases)
+    if not alternatives:
         return False
-    # Reject added punctuation that may introduce ambiguity, multiple instructions,
-    # or an alternative target. The accepted wording must preserve the ordered
-    # content tokens rather than simply being different from the user request.
-    return bool(style_tokens(target)) and style_tokens(candidate) == style_tokens(target)
+    prefix = r"(?:no|without|exclude|avoid|omit|remove|free of|lacking)"
+    optional = r"(?:(?:any|all|the|added|new|additional)\s+)*"
+    return bool(re.search(r"\b" + prefix + r"\s+" + optional + r"(?:" + alternatives + r")\b", text.casefold())
+                or re.search(r"\b(?:vocal[- ]free|instrumental[- ]only)\b", text.casefold()))
+
+def remix_caption_honors_request(candidate, target, instrumental=False):
+    """Accept useful semantic expansion without losing user constraints or changing genre."""
+    candidate = str(candidate or "").strip()
+    target = str(target or "").strip()
+    if not candidate or len(candidate) > 512 or not target:
+        return False
+
+    requested_genres = {genre for genre, aliases in REMIX_GENRES.items() if style_mentions(target, aliases)}
+    generated_genres = {genre for genre, aliases in REMIX_GENRES.items() if style_mentions(candidate, aliases)}
+    if not requested_genres.issubset(generated_genres) or generated_genres - requested_genres:
+        return False
+
+    for aliases in REMIX_CONCEPTS.values():
+        if style_mentions(target, aliases) and not style_mentions(candidate, aliases):
+            return False
+        if style_negates(target, aliases) and style_mentions(candidate, aliases) and not style_negates(candidate, aliases):
+            return False
+
+    vocal_terms = ("vocals", "vocal", "singing", "singer", "lyrics")
+    no_vocals = instrumental or style_negates(target, vocal_terms)
+    if no_vocals and style_mentions(candidate, vocal_terms) and not style_negates(candidate, vocal_terms):
+        return False
+    return True
+
+def faithful_target_caption(candidate, target):
+    """Compatibility wrapper for callers using the previous validator name."""
+    return remix_caption_honors_request(candidate, target)
+
+def fallback_remix_caption(target):
+    """Build a grounded, mix-aware caption when local AI formatting is unavailable."""
+    target = str(target or "").strip()
+    suffix = ("Build a cohesive arrangement with distinct, complementary musical parts "
+              "and balanced dynamics, keeping the mix clear and controlled.")
+    if target and len(target) + 2 + len(suffix) <= 512:
+        return target.rstrip(" .") + ". " + suffix
+    return target
 
 
 def plan_song(request, user_query, source, progress):
@@ -260,12 +361,14 @@ def plan_song(request, user_query, source, progress):
     except Exception:
         if mode == "text2music" or wants_lyrics:
             raise
-        progress.set("Planner initialization failed; preserving requested target style")
+        request["caption"] = fallback_remix_caption(target)
+        progress.set("Planner initialization failed; using a structured remix fallback")
         return "request_target"
     if not available:
         if mode == "text2music" or wants_lyrics:
             raise RuntimeError("This request requires the local ACE Step 0.6B LM checkpoint. Install it or use Manual settings.")
-        progress.set("Planner unavailable; preserving requested target style")
+        request["caption"] = fallback_remix_caption(target)
+        progress.set("Planner unavailable; using a structured remix fallback")
         return "request_target"
     try:
         if mode == "text2music":
@@ -290,10 +393,10 @@ def plan_song(request, user_query, source, progress):
             elif result.duration is not None and math.isfinite(result.duration):
                 request["duration"] = max(10, min(240, round(result.duration)))
             return "planned"
-        progress.set("Formatting requested target style")
-        # format_sample takes a musical description, not a conversational
-        # instruction prompt. Do not pass prior source captions or lyrics:
-        # the source waveform already supplies audio conditioning.
+        progress.set("Expanding the requested musical direction")
+        # format_sample receives only the request-derived target brief. Source
+        # captions and lyrics are deliberately excluded; the waveform remains
+        # the actual audio conditioning for ACE Step's cover/repaint task.
         metadata = {"duration": request["duration"]}
         if tempo is not None:
             metadata["bpm"] = tempo
@@ -301,19 +404,19 @@ def plan_song(request, user_query, source, progress):
             metadata["keyscale"] = key
         planner_lyrics = "[Instrumental]" if request["instrumental"] else ""
         try:
-            result = format_sample(planner, target, planner_lyrics, user_metadata=metadata, temperature=0.2)
+            result = format_sample(planner, target, planner_lyrics, user_metadata=metadata, temperature=0.45)
         except Exception:
             if wants_lyrics:
                 raise
-            progress.set("Planner formatting failed; preserving requested target style")
+            request["caption"] = fallback_remix_caption(target)
+            progress.set("Planner formatting failed; using a structured remix fallback")
             return "request_target"
         candidate = str(getattr(result, "caption", "") or "").strip()
-        accepted = result.success and faithful_target_caption(candidate, target)
+        accepted = bool(getattr(result, "success", False)) and remix_caption_honors_request(
+            candidate, target, instrumental=request["instrumental"])
         if not accepted:
-            progress.set("Planner changed or omitted requested style; retaining target direction")
-        # The request-derived target is always usable independently of the planner.
-        # Never replace it with a speculative description of the source.
-        request["caption"] = candidate if accepted else target
+            progress.set("AI caption failed musical constraint checks; using the grounded remix fallback")
+        request["caption"] = candidate if accepted else fallback_remix_caption(target)
         if wants_lyrics:
             lyrics = bounded_text(getattr(result, "lyrics", ""), 4096) if accepted else ""
             if not lyrics or lyrics.lower() == "[instrumental]":

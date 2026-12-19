@@ -907,7 +907,7 @@ impl Studio {
                     ui.horizontal(|ui| {
                         ui.add_enabled_ui(!busy, |ui| self.audio_picker(ui));
                         let hint = match self.p.draft.mode.as_str() {
-                            "cover" => "Describe how to remix the entire song…",
+                            "cover" => "Describe the target style, arrangement and production. Say what to preserve or change…",
                             "repaint" => "Describe the change to the passage…",
                             "extend" => "Describe how the music should continue…",
                             _ if follow_up => "Describe your song or ask for a refinement…",
@@ -997,7 +997,7 @@ impl Studio {
                 .desired_rows(5)
                 .desired_width(f32::INFINITY)
                 .hint_text(match r.mode.as_str() {
-                    "cover" => "Describe how to transform the song…",
+                    "cover" => "Target genre, instrumentation, arrangement, production, and what to preserve or change…",
                     "repaint" => "Describe the change to the passage…",
                             "extend" => "Describe how the music should continue…",
                     _ => "Genre, instruments, mood, energy…",
@@ -1200,7 +1200,7 @@ impl Studio {
             } else if let Err(error) = engine::validate_source_duration(&mode, clip.len) {
                 ui.add(Label::new(RichText::new(error.to_string()).color(CORAL)).wrap());
             } else if mode == "cover" {
-                ui.add(Label::new(RichText::new("Transform the entire song using your prompt. Describe what you want to change or preserve.").size(12.).color(DIM)).wrap());
+                ui.add(Label::new(RichText::new("The full source recording supplies musical context. Describe the target style, arrangement and production changes, plus any melody, vocals or structure to preserve. The local planner expands your direction into a detailed musical caption without substituting another genre.").size(12.).color(DIM)).wrap());
             }
             if mode == "extend" && engine::validate_source_duration(&mode, clip.len).is_ok() {
                 let r = &mut self.p.draft;
@@ -1214,9 +1214,15 @@ impl Studio {
                 label(ui, &format!("New total: {:.1} s · original kept separately", clip.len + r.duration as f64));
                 ui.add(Label::new(RichText::new("Uses the existing audio as context; blends a short overlap at the join. Use Manual to provide continuation lyrics. To start at a different position, select a trimmed editor clip as the source.").size(12.).color(DIM)).wrap());
             }
-            if !reference && mode != "extend" && (advanced || mode == "repaint") && engine::validate_source_duration(&mode, clip.len).is_ok() {
+            if !reference && mode != "extend" && (advanced || mode == "repaint" || mode == "cover") && engine::validate_source_duration(&mode, clip.len).is_ok() {
                 let r = &mut self.p.draft;
-                ui.add(Slider::new(&mut r.strength, 0.0..=1.).text(if mode == "cover" { "Similarity" } else { "Preservation" }));
+                let response = ui.add(Slider::new(&mut r.strength, 0.0..=1.).text(if mode == "cover" { "Source similarity" } else { "Preservation" }));
+                if mode == "cover" {
+                    response.on_hover_text("Higher values retain more of the source structure. Lower values allow a stronger transformation. Around 0.5 is a balanced starting point; use lower values for a major re-style.");
+                    ui.add(Label::new(RichText::new("Lower similarity allows more substantial changes; higher similarity keeps the original arrangement closer.").size(11.).color(DIM)).wrap());
+                } else {
+                    response.on_hover_text("Higher values preserve more of the selected source passage.");
+                }
                 if mode == "repaint" {
                     let [a, b] = r.marked.get_or_insert([0., 10.]);
                     *a = a.clamp(0., clip.len - 0.5);
