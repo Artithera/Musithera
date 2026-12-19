@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1] / 'src' / 'ace.py'
-FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', 'style_tokens', 'faithful_target_caption', 'style_mentions', 'style_negates', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning'}
+FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning'}
 
 
 class ConditioningTests(unittest.TestCase):
@@ -123,6 +123,22 @@ class ConditioningTests(unittest.TestCase):
         self.assertIn('balanced dynamics', fallback)
         long_target = 'dark techno ' + 'deep bass ' * 50
         self.assertEqual(self.ns['fallback_remix_caption'](long_target), long_target)
+
+    def test_mood_structure_and_vocal_requirements_are_preserved(self):
+        target = 'Dark, melancholic synthwave with warm bass. Preserve the original song structure and use no vocals.'
+        valid = ('A brooding, wistful synthwave rework with warm analog bass, '
+                 'the original song form intact, and a vocal-free instrumental arrangement.')
+        self.assertTrue(self.ns['remix_caption_honors_request'](valid, target, instrumental=True))
+        contradictory = ('An upbeat, cheerful synthwave arrangement with warm bass, '
+                          'a new song form and a wordless choir.')
+        self.assertFalse(self.ns['remix_caption_honors_request'](contradictory, target, instrumental=True))
+
+    def test_explicit_vocal_preservation_cannot_be_dropped(self):
+        target = 'Keep the original vocals and melody over heavier bass.'
+        self.assertFalse(self.ns['remix_caption_honors_request'](
+            'A heavier bass arrangement retaining the original melody.', target))
+        self.assertTrue(self.ns['remix_caption_honors_request'](
+            'A heavier bass arrangement retaining the original singing and melody.', target))
 
     def test_semantic_expansion_is_accepted_without_word_for_word_identity(self):
         r = self.request()

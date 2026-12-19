@@ -215,23 +215,6 @@ def target_style(query):
     return target
 
 
-def style_tokens(text):
-    """Conservative lexical check, not a claim of semantic understanding.
-
-    Normalize only safe surface variations. Keep word order,
-    negations, quantities and preservation/change verbs. Unknown additions,
-    omissions and reordered requirements all trigger the request-derived fallback.
-    """
-    aliases = {"preserved": "preserve", "preserving": "preserve",
-               "retained": "retain", "retaining": "retain",
-               "melodies": "melody", "harmonies": "harmony",
-               "synthesizers": "synthesizer", "synths": "synthesizer", "synth": "synthesizer",
-               "rhythms": "rhythm", "drums": "drum", "vocals": "vocal"}
-    # Keep punctuation that can change negation, numeric values, or grouping.
-    words = re.findall(r"[^\W_]+(?:[#♯♭])?|[^\w\s]", text.casefold().strip().rstrip("."))
-    return tuple(aliases.get(word, word) for word in words)
-
-
 REMIX_CONCEPTS = {
     "percussion": ("percussion", "percussionny", "percussiony", "drums", "drum kit", "drumkit"),
     "bass": ("bass", "sub bass", "sub-bass", "808", "low end", "low-end"),
@@ -252,37 +235,91 @@ REMIX_CONCEPTS = {
     "distortion": ("distortion", "distorted", "saturated", "overdrive", "fuzz"),
     "dynamic range": ("dynamic", "dynamics", "build", "crescendo", "impact"),
     "spatial production": ("spacious", "wide", "stereo", "reverb", "roomy", "expansive"),
+    "structure": ("structure", "song form", "section order", "arrangement form"),
+    "dark": ("dark", "brooding", "shadowy", "ominous", "moody"),
+    "melancholic": ("melancholic", "melancholy", "wistful", "mournful", "somber"),
+    "uplifting": ("uplifting", "hopeful", "inspiring", "optimistic", "triumphant"),
+    "aggressive": ("aggressive", "fierce", "abrasive", "ferocious", "hard-hitting"),
+    "gentle": ("gentle", "delicate", "soft", "subtle", "tender"),
+    "dreamy": ("dreamy", "ethereal", "floating", "hazy"),
+    "haunting": ("haunting", "eerie", "ghostly", "uncanny"),
+    "romantic": ("romantic", "intimate", "tender"),
+    "nostalgic": ("nostalgic", "retro", "reminiscent"),
+    "playful": ("playful", "quirky", "whimsical"),
+    "energetic": ("energetic", "high-energy", "driving", "forceful", "up-tempo"),
+    "calm": ("calm", "peaceful", "serene", "relaxing", "tranquil"),
+    "warm": ("warm", "warmth", "rounded", "analog warmth"),
+    "cold": ("cold", "icy", "clinical"),
+    "heavy": ("heavy", "massive", "crushing", "weighty"),
+    "minimal": ("minimal", "minimalist", "sparse", "stripped-back"),
+    "bright": ("bright", "sparkling", "shimmering", "luminous"),
+    "emotional": ("emotional", "expressive", "heartfelt", "passionate"),
 }
 
 REMIX_GENRES = {
+    "afrobeat": ("afrobeat", "afrobeats"),
+    "afro house": ("afro house", "afro-house"),
+    "alternative": ("alternative", "alt"),
+    "alternative rock": ("alternative rock", "alt rock"),
     "ambient": ("ambient",),
+    "baroque": ("baroque",),
+    "bluegrass": ("bluegrass",),
+    "bossa nova": ("bossa nova", "bossa-nova"),
     "breakbeat": ("breakbeat",),
+    "chillout": ("chillout", "chill out"),
     "classical": ("classical",),
     "country": ("country",),
+    "dancehall": ("dancehall",),
     "disco": ("disco",),
+    "downtempo": ("downtempo", "down tempo"),
+    "dream pop": ("dream pop",),
+    "drill": ("drill",),
     "drum and bass": ("drum and bass", "drum & bass", "dnb"),
     "dubstep": ("dubstep",),
     "electronic": ("electronic", "electronica", "edm"),
+    "flamenco": ("flamenco",),
     "folk": ("folk",),
     "funk": ("funk",),
+    "future bass": ("future bass",),
+    "garage": ("garage", "uk garage", "ukg"),
+    "grunge": ("grunge",),
     "glitch hop": ("glitch hop", "glitch-hop"),
     "gospel": ("gospel",),
+    "hardcore": ("hardcore",),
     "hip hop": ("hip hop", "hip-hop", "rap"),
+    "industrial": ("industrial",),
     "house": ("house",),
     "indie": ("indie",),
+    "jungle": ("jungle",),
     "jazz": ("jazz",),
     "latin": ("latin",),
+    "melodic techno": ("melodic techno",),
     "metal": ("metal",),
+    "neo soul": ("neo soul", "neosoul"),
+    "new wave": ("new wave",),
+    "orchestral": ("orchestral", "symphonic"),
     "pop": ("pop",),
+    "post punk": ("post punk", "post-punk"),
+    "post rock": ("post rock", "post-rock"),
+    "progressive house": ("progressive house",),
+    "progressive rock": ("progressive rock",),
+    "psytrance": ("psytrance", "psy trance"),
     "punk": ("punk",),
     "reggae": ("reggae",),
     "reggaeton": ("reggaeton",),
+    "salsa": ("salsa",),
+    "shoegaze": ("shoegaze",),
+    "ska": ("ska",),
+    "swing": ("swing",),
+    "tech house": ("tech house",),
     "rock": ("rock",),
     "soul": ("soul", "r&b", "r and b"),
     "synthwave": ("synthwave",),
     "techno": ("techno",),
     "trance": ("trance",),
     "trap": ("trap",),
+    "trip hop": ("trip hop", "trip-hop"),
+    "vaporwave": ("vaporwave",),
 }
 
 def _style_normalize(text):
@@ -319,15 +356,15 @@ def remix_caption_honors_request(candidate, target, instrumental=False):
         if style_negates(target, aliases) and style_mentions(candidate, aliases) and not style_negates(candidate, aliases):
             return False
 
-    vocal_terms = ("vocals", "vocal", "singing", "singer", "lyrics")
+    vocal_terms = ("vocals", "vocal", "vocalist", "vocalists", "singing", "singer", "singers",
+                   "lyrics", "voice", "voices", "choir", "choral", "a cappella")
     no_vocals = instrumental or style_negates(target, vocal_terms)
     if no_vocals and style_mentions(candidate, vocal_terms) and not style_negates(candidate, vocal_terms):
         return False
+    if style_mentions(target, vocal_terms) and not style_negates(target, vocal_terms):
+        if not style_mentions(candidate, vocal_terms) or style_negates(candidate, vocal_terms):
+            return False
     return True
-
-def faithful_target_caption(candidate, target):
-    """Compatibility wrapper for callers using the previous validator name."""
-    return remix_caption_honors_request(candidate, target)
 
 def fallback_remix_caption(target):
     """Build a grounded, mix-aware caption when local AI formatting is unavailable."""
