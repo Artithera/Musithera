@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1] / 'src' / 'ace.py'
-FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning'}
+FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning'}
 
 
 class ConditioningTests(unittest.TestCase):
@@ -139,6 +139,13 @@ class ConditioningTests(unittest.TestCase):
             'A heavier bass arrangement retaining the original melody.', target))
         self.assertTrue(self.ns['remix_caption_honors_request'](
             'A heavier bass arrangement retaining the original singing and melody.', target))
+
+    def test_explicit_melody_and_structure_preservation_cannot_be_dropped(self):
+        target = 'Preserve the original melodies and song structure while adding heavier bass.'
+        self.assertFalse(self.ns['remix_caption_honors_request'](
+            'A heavier bass arrangement featuring the original melodies and song structure.', target))
+        self.assertTrue(self.ns['remix_caption_honors_request'](
+            'A heavier bass arrangement preserving the original melodies and song structure.', target))
 
     def test_semantic_expansion_is_accepted_without_word_for_word_identity(self):
         r = self.request()

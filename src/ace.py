@@ -340,6 +340,17 @@ def style_negates(text, aliases):
     return bool(re.search(r"\b" + prefix + r"\s+" + optional + r"(?:" + alternatives + r")\b", text.casefold())
                 or re.search(r"\b(?:vocal[- ]free|instrumental[- ]only)\b", text.casefold()))
 
+def preserves_concept(text, aliases):
+    """Check that a musical element is described as retained, not merely mentioned."""
+    verbs = r"(?:preserv\\w*|retain\\w*|keep\\w*|maintain\\w*|leave|leaves|left|remain\\w*|stay\\w*)"
+    concept = "|".join(re.escape(_style_normalize(alias).strip()) for alias in aliases)
+    if not concept:
+        return False
+    forward = r"\\b" + verbs + r"(?:\\W+\\w+){0,5}\\W+(?:" + concept + r")\\b"
+    reverse = r"\\b(?:" + concept + r")(?:\\W+\\w+){0,5}\\W+(?:intact|unchanged|recognizable|preserved)\\b"
+    return bool(re.search(forward, _style_normalize(text)) or re.search(reverse, _style_normalize(text)))
+
+
 def remix_caption_honors_request(candidate, target, instrumental=False):
     """Accept useful semantic expansion without losing user constraints or changing genre."""
     candidate = str(candidate or "").strip()
@@ -356,6 +367,8 @@ def remix_caption_honors_request(candidate, target, instrumental=False):
         if style_mentions(target, aliases) and not style_mentions(candidate, aliases):
             return False
         if style_negates(target, aliases) and style_mentions(candidate, aliases) and not style_negates(candidate, aliases):
+            return False
+        if preserves_concept(target, aliases) and not preserves_concept(candidate, aliases):
             return False
 
     vocal_terms = ("vocals", "vocal", "vocalist", "vocalists", "singing", "singer", "singers",
