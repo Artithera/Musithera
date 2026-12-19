@@ -90,7 +90,7 @@ impl Default for Recipe {
             random: true,
             takes: 1,
             steps: 8,
-            strength: 0.5,
+            strength: 0.65,
             shift: 1.,
             bpm: 120,
             auto_bpm: false,

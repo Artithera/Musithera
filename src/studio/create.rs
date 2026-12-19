@@ -305,6 +305,9 @@ impl Studio {
             self.fail(error.to_string());
             return;
         }
+        if mode == "cover" && self.p.draft.mode != "cover" {
+            self.p.draft.strength = 0.5;
+        }
         self.p.draft.mode = mode.into();
         self.attach(index);
         if mode == "extend" {
@@ -362,6 +365,7 @@ impl Studio {
             self.p.conversations[index].name = asset.name.clone();
         }
         let a = &self.p.assets[i];
+        let source_was_remix = a.recipe.as_ref().is_some_and(|recipe| recipe.mode == "cover");
         let mut r = a.recipe.clone().unwrap_or_default();
         if let Some(rendered) = r.rendered.take() {
             r.auto_bpm = rendered.bpm.is_none();
@@ -378,6 +382,9 @@ impl Studio {
                     _ => "text2music",
                 }
                 .into();
+                if action == "Remix" && !source_was_remix {
+                    self.p.draft.strength = 0.5;
+                }
                 self.attach(i);
             }
             _ => {}
@@ -985,6 +992,9 @@ impl Studio {
         ui.horizontal_wrapped(|ui| {
             for mode in ["text2music", "cover", "repaint", "extend"] {
                 if pill(ui, mode_name(mode), r.mode == mode) {
+                    if mode == "cover" && r.mode != "cover" {
+                        r.strength = 0.5;
+                    }
                     r.mode = mode.into();
                 }
             }
@@ -1200,7 +1210,7 @@ impl Studio {
             } else if let Err(error) = engine::validate_source_duration(&mode, clip.len) {
                 ui.add(Label::new(RichText::new(error.to_string()).color(CORAL)).wrap());
             } else if mode == "cover" {
-                ui.add(Label::new(RichText::new("The full source recording supplies musical context. Describe the target style, arrangement and production changes, plus any melody, vocals or structure to preserve. The local planner expands your direction into a detailed musical caption without substituting another genre.").size(12.).color(DIM)).wrap());
+                ui.add(Label::new(RichText::new("The full source recording supplies musical context. Describe the target style, arrangement and production changes, plus any melody, vocals or structure to preserve. The local planner expands your direction into a detailed musical caption and guards against common genre substitutions.").size(12.).color(DIM)).wrap());
             }
             if mode == "extend" && engine::validate_source_duration(&mode, clip.len).is_ok() {
                 let r = &mut self.p.draft;
