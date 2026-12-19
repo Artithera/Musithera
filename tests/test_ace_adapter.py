@@ -681,6 +681,7 @@ class RenderTakeDurationTests(unittest.TestCase):
         )
         namespace = {
             'json': json,
+            'math': math,
             'TASK_INSTRUCTIONS': {'text2music': 'Create music'},
             'GenerationParams': lambda **kwargs: types.SimpleNamespace(**kwargs),
             'GenerationConfig': lambda **kwargs: types.SimpleNamespace(**kwargs),
