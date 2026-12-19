@@ -342,12 +342,12 @@ def style_negates(text, aliases):
 
 def preserves_concept(text, aliases):
     """Check that a musical element is described as retained, not merely mentioned."""
-    verbs = r"(?:preserv\\w*|retain\\w*|keep\\w*|maintain\\w*|leave|leaves|left|remain\\w*|stay\\w*)"
+    verbs = r"(?:preserv\w*|retain\w*|keep\w*|maintain\w*|leave|leaves|left|remain\w*|stay\w*)"
     concept = "|".join(re.escape(_style_normalize(alias).strip()) for alias in aliases)
     if not concept:
         return False
-    forward = r"\\b" + verbs + r"(?:\\W+\\w+){0,5}\\W+(?:" + concept + r")\\b"
-    reverse = r"\\b(?:" + concept + r")(?:\\W+\\w+){0,5}\\W+(?:intact|unchanged|recognizable|preserved)\\b"
+    forward = r"\b" + verbs + r"(?:\W+\w+){0,5}\W+(?:" + concept + r")\b"
+    reverse = r"\b(?:" + concept + r")(?:\W+\w+){0,5}\W+(?:intact|unchanged|recognizable|preserved)\b"
     return bool(re.search(forward, _style_normalize(text)) or re.search(reverse, _style_normalize(text)))
 
 
