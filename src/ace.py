@@ -986,7 +986,12 @@ def load_audio_model(device, precision, progress, profile="native", model_name="
             progress.set("Full lyric encoder FP32 active")
         elif profile.startswith("decoder-layer-fp32:"):
             layer_index = int(profile.split(":", 1)[1])
-            if actual != "float16" or not install_decoder_layer_fp32(candidate.model, layer_index):
+            if actual != "float16":
+                raise RuntimeError("Selective diffusion FP32 requires CUDA FP16 base weights")
+            # Preserve the lyric guard from the failed diagnostic attempt while
+            # upcasting only the offending DiT block.
+            install_lyric_profile(candidate.model, "lyric-tail")
+            if not install_decoder_layer_fp32(candidate.model, layer_index):
                 raise RuntimeError(f"Cannot apply selective FP32 to ACE Step DiT layer {layer_index}")
             progress.set(f"Selective FP32 diffusion layer {layer_index} active")
         elif profile != "native":
