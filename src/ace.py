@@ -2011,11 +2011,7 @@ def run_stem_generation(job, request, setting, takes, seed, stem_mode,
     if "global_caption" not in inspect.signature(GenerationParams).parameters:
         raise RuntimeError("This ACE Step installation lacks global_caption support for synchronized Lego stem generation. Update the local ACE Step 1.5 runtime.")
 
-    source_audio_path = source_audio_analysis_path(job, mode, extension)
-    origin = plan_song(
-        request, user_query, source, progress,
-        source_audio_path=source_audio_path, precision_setting=setting,
-    ) if auto_plan else "manual"
+    origin = plan_song(request, user_query, source, progress) if auto_plan else "manual"
     validate_conditioning(request)
     if (job / "reference.wav").is_file():
         request["reference_audio"] = str(job / "reference.wav")
@@ -2315,7 +2311,11 @@ def run(job, progress):
         request["shift"] = 3.0
         run_source_track(job, request, setting, takes, seed, auto_plan, source, progress)
         return
-    origin = plan_song(request, user_query, source, progress) if auto_plan else "manual"
+    source_audio_path = source_audio_analysis_path(job, mode, extension)
+    origin = plan_song(
+        request, user_query, source, progress,
+        source_audio_path=source_audio_path, precision_setting=setting,
+    ) if auto_plan else "manual"
     if extension:
         if mode != "repaint":
             raise ValueError("Extension requires the native repaint task")

@@ -105,6 +105,32 @@ class ConditioningTests(unittest.TestCase):
         self.assertIsNone(self.ns["source_audio_analysis_path"](job, "text2music", False))
         self.assertIsNone(self.ns["source_audio_analysis_path"](job, "lego", False))
 
+    def test_main_remix_and_repaint_pass_source_audio_to_the_planner(self):
+        tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
+        functions = {
+            node.name: node for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+        }
+        run_calls = [
+            node for node in ast.walk(functions["run"])
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "plan_song"
+        ]
+        self.assertEqual(len(run_calls), 1)
+        run_keywords = {item.arg for item in run_calls[0].keywords}
+        self.assertIn("source_audio_path", run_keywords)
+        self.assertIn("precision_setting", run_keywords)
+
+        stem_calls = [
+            node for node in ast.walk(functions["run_stem_generation"])
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "plan_song"
+        ]
+        self.assertEqual(len(stem_calls), 1)
+        self.assertNotIn("source_audio_path", {item.arg for item in stem_calls[0].keywords})
+
     def test_source_audio_is_understood_before_planner_formatting(self):
         events = []
         source_style = (
