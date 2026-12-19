@@ -180,6 +180,16 @@ class ConditioningTests(unittest.TestCase):
         self.assertIn('Richer bass', r['caption'])
         self.assertIn('balanced dynamics', r['caption'])
 
+    def test_conversational_remix_prefixes_are_removed(self):
+        cases = {
+            'Can you remix this song with dark techno and deep bass': 'Dark techno and deep bass',
+            'I want you to remix this song into ambient house with more percussion': 'Ambient house with more percussion',
+            'Make it grandiose, more percussionny, more bass and more guitar': 'Grandiose, more percussionny, more bass and more guitar',
+        }
+        for query, expected in cases.items():
+            with self.subTest(query=query):
+                self.assertEqual(self.ns['target_style'](query), expected)
+
     def test_long_target_not_silently_truncated(self):
         with self.assertRaises(ValueError):
             self.plan(self.request(), 'dark techno ' + 'deep bass ' * 60)
