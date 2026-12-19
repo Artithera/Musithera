@@ -747,8 +747,10 @@ def install_finite_boundaries(handler):
 def recovery_profiles(device, precision, capability, total_vram, task_type=None):
     if device != "cuda":
         return [(device, precision, "native")]
-    if task_type in ("lego", "extract", "complete"):
-        return [(device, precision, "native"), ("cpu", "float32", "native")] if device == "cuda" else [(device, precision, "native")]
+    # Base/Lego uses the same FP16 lyric encoder on Pascal as Turbo. Try the
+    # narrow projection guard first, then the full encoder guard if needed.
+    # Checkpoint layouts without the recognized encoder safely fall through
+    # to CPU FP32 rather than modifying unknown modules.
     legacy = capability is not None and capability[0] < 8 and precision == "float16"
     if legacy:
         # The first attempt is already guarded. The wider encoder-only
@@ -1012,7 +1014,9 @@ def render_with_recovery(job, request, mode, seed, index, total, progress, setti
     else:
         profiles = profiles[:1]
     last_error = None
-    for position, (device, precision, profile) in enumerate(profiles):
+    position = 0
+    while position < len(profiles):
+        device, precision, profile = profiles[position]
         try:
             load_audio_model(device, precision, progress, profile, model_name)
             duration = render_take(job, request, mode, seed, index, total, progress,
@@ -1022,19 +1026,46 @@ def render_with_recovery(job, request, mode, seed, index, total, progress, setti
             return duration, device, precision, audio_handler.musithera_applied_profile
         except Exception as exc:
             message = str(exc)
-            retryable = numerical_failure(message) or "out of memory" in message.casefold()
-            if setting != "auto" or not retryable or position + 1 >= len(profiles):
+            lowered = message.casefold()
+            out_of_memory = "out of memory" in lowered
+            unavailable_guard = "requested lyric precision guard unavailable" in lowered
+            retryable = numerical_failure(message) or out_of_memory or unavailable_guard
+            next_position = position + 1
+            # Wider FP32 encoder recovery cannot solve a CUDA allocation
+            # failure. Skip any remaining CUDA profile and go directly to CPU.
+            if out_of_memory and device == "cuda":
+                while next_position < len(profiles) and profiles[next_position][0] == "cuda":
+                    next_position += 1
+            if setting != "auto" or not retryable or next_position >= len(profiles):
                 if key and retryable:
                     write_profile(key, None)
                 raise
             last_error = message
-            progress.set(f"{model_name} {profile} failed; releasing model before retry")
+            print(
+                f"[Musithera recovery] {model_name} {profile} on "
+                f"{device}/{precision} failed: {message}",
+                file=sys.stderr,
+                flush=True,
+            )
+            traceback.print_exc()
             if key:
                 write_profile(key, None)
             release_audio()
-            next_device, next_precision, next_profile = profiles[position + 1]
-            progress.set(f"Retrying the same audio task on {next_device.upper()} {next_precision.upper()}")
+            next_device, next_precision, _ = profiles[next_position]
+            reason = message.splitlines()[0][:160]
+            progress.set(
+                f"{model_name} {profile} failed ({reason}); releasing model before retry"
+            )
+            progress.set(
+                f"Retrying the same audio task on {next_device.upper()} {next_precision.upper()}"
+            )
+            position = next_position
     raise RuntimeError(last_error or f"Could not initialize {model_name}")
+
+
+def lyrics_for_stem(track, lyrics):
+    """Only pass lyric conditioning to tracks that actually contain vocals."""
+    return (lyrics or "") if track in ("vocals", "backing_vocals") else ""
 
 
 def run_stem_generation(job, request, setting, takes, seed, stem_steps,
@@ -1113,7 +1144,7 @@ def run_stem_generation(job, request, setting, takes, seed, stem_steps,
                 src_audio=str(guide_path),
                 caption=stem_track_caption(request["caption"], track),
                 global_caption=global_caption,
-                lyrics=request["lyrics"] if vocal_track else "[Instrumental]",
+                lyrics=lyrics_for_stem(track, request["lyrics"]),
                 instrumental=not vocal_track,
                 vocal_language=request.get("vocal_language", "unknown") if vocal_track else "unknown",
                 duration=expected_duration,
@@ -1186,14 +1217,13 @@ def run_source_track(job, request, setting, takes, seed, auto_plan, source, prog
         extraction_brief = f"Isolate the {track.replace('_', ' ')} performance as a clean, independent stem with minimal bleed from other instruments."
         request["caption"] = bounded_text(extraction_brief + " " + request.get("caption", ""), 512)
         request["instrumental"] = track not in ("vocals", "backing_vocals")
-        request["lyrics"] = (source or {}).get("lyrics", "") if not request["instrumental"] else "[Instrumental]"
+        request["lyrics"] = lyrics_for_stem(track, (source or {}).get("lyrics", ""))
     elif mode == "lego":
         original_caption = request.get("caption", "")
         request["global_caption"] = (source or {}).get("caption") or original_caption
         request["caption"] = bounded_text(STEM_ROLES[track] + " " + original_caption, 512)
         request["instrumental"] = track not in ("vocals", "backing_vocals")
-        if request["instrumental"]:
-            request["lyrics"] = "[Instrumental]"
+        request["lyrics"] = lyrics_for_stem(track, request.get("lyrics", ""))
     validate_conditioning(request)
     request["src_audio"] = str(source_audio)
     request["duration"] = float(request["duration"])
