@@ -757,169 +757,6 @@ def install_finite_boundaries(handler, decoder_diagnostics=False):
         decoder.register_forward_hook(hook("diffusion decoder step"))
 
 
-def _map_floating_tensors(value, dtype):
-    if torch.is_tensor(value):
-        return value.to(dtype=dtype) if value.is_floating_point() else value
-    if isinstance(value, tuple):
-        return tuple(_map_floating_tensors(item, dtype) for item in value)
-    if isinstance(value, list):
-        return [_map_floating_tensors(item, dtype) for item in value]
-    if isinstance(value, dict):
-        return {key: _map_floating_tensors(item, dtype) for key, item in value.items()}
-    return value
-
-
-def _map_tensors_to_device_dtype(value, device, dtype, cache=None):
-    """Move nested tensor inputs while changing only floating-point precision."""
-    if torch.is_tensor(value):
-        key = (id(value), str(device), dtype)
-        if cache is not None and key in cache:
-            return cache[key]
-        target_dtype = dtype if value.is_floating_point() else value.dtype
-        moved = value.to(device=device, dtype=target_dtype)
-        if cache is not None:
-            cache[key] = moved
-        return moved
-    if isinstance(value, tuple):
-        return tuple(_map_tensors_to_device_dtype(item, device, dtype, cache) for item in value)
-    if isinstance(value, list):
-        return [_map_tensors_to_device_dtype(item, device, dtype, cache) for item in value]
-    if isinstance(value, dict):
-        return {key: _map_tensors_to_device_dtype(item, device, dtype, cache) for key, item in value.items()}
-    return value
-
-
-def install_decoder_cpu_layer(handler, layer_index):
-    """Offload one unstable DiT layer to CPU FP32 and keep the remaining tail on CUDA FP32."""
-    model = getattr(handler, "model", None)
-    decoder = getattr(model, "decoder", None)
-    layers = getattr(decoder, "layers", None)
-    tail_device = torch.device(getattr(handler, "device", "cuda"))
-    cpu = torch.device("cpu")
-    if (tail_device.type not in ("cuda", "cpu")
-            or not isinstance(layers, torch.nn.ModuleList)
-            or not isinstance(layer_index, int)
-            or not 0 <= layer_index < len(layers)):
-        return False
-    existing = getattr(decoder, "_musithera_cpu_layer_index", None)
-    if existing is not None:
-        return existing == layer_index
-    if getattr(decoder, "_musithera_cpu_layer_wrapped", False):
-        return False
-    if any(type(layer).__name__ != "AceStepDiTLayer" for layer in layers[layer_index:]):
-        return False
-    norm_out = getattr(decoder, "norm_out", None)
-    proj_out = getattr(decoder, "proj_out", None)
-    if not isinstance(norm_out, torch.nn.Module) or not isinstance(proj_out, torch.nn.Module):
-        return False
-
-    # The unstable block runs on CPU. Only later blocks and the output head
-    # need an FP32 copy on CUDA; reject before mutation if VRAM is tight.
-    cuda_tail = [*layers[layer_index + 1:], norm_out, proj_out]
-    required_bytes = sum(
-        tensor.numel() * 4
-        for module in cuda_tail
-        for tensor in (*module.parameters(), *module.buffers())
-        if tensor.is_floating_point() and tensor.device.type == "cuda"
-    )
-    if tail_device.type == "cuda":
-        try:
-            free_bytes, _total_bytes = torch.cuda.mem_get_info(tail_device)
-        except (RuntimeError, AttributeError):
-            return False
-        if free_bytes < required_bytes + 256 * 1024 ** 2:
-            return False
-
-    original_decoder_forward = decoder.forward
-    if not callable(original_decoder_forward):
-        return False
-    transfer_state = threading.local()
-
-    def restore_hybrid_placement():
-        layers[layer_index].to(device=cpu, dtype=torch.float32)
-        for layer in layers[layer_index + 1:]:
-            layer.to(device=tail_device, dtype=torch.float32)
-        norm_out.to(device=tail_device, dtype=torch.float32)
-        proj_out.to(device=tail_device, dtype=torch.float32)
-
-    # The selected layer owns CPU KV tensors; later layers own CUDA KV tensors.
-    # ACE shares one cache object, so move only tensor arguments for each layer.
-    selected_layer = layers[layer_index]
-    original_cpu_forward = selected_layer.forward
-
-    def forward_cpu_fp32(*args, **kwargs):
-        cache = getattr(transfer_state, "tensor_cache", None)
-        cpu_args = tuple(
-            _map_tensors_to_device_dtype(value, cpu, torch.float32, cache)
-            for value in args
-        )
-        cpu_kwargs = {
-            key: _map_tensors_to_device_dtype(value, cpu, torch.float32, cache)
-            for key, value in kwargs.items()
-        }
-        with torch.autocast(device_type="cpu", enabled=False):
-            return original_cpu_forward(*cpu_args, **cpu_kwargs)
-
-    selected_layer.forward = forward_cpu_fp32
-    selected_layer._musithera_cpu_offload = True
-
-    for layer in layers[layer_index + 1:]:
-        original_gpu_forward = layer.forward
-
-        def forward_gpu_fp32(*args, _original=original_gpu_forward, **kwargs):
-            cache = getattr(transfer_state, "tensor_cache", None)
-            gpu_args = tuple(
-                _map_tensors_to_device_dtype(value, tail_device, torch.float32, cache)
-                for value in args
-            )
-            gpu_kwargs = {
-                key: _map_tensors_to_device_dtype(value, tail_device, torch.float32, cache)
-                for key, value in kwargs.items()
-            }
-            with torch.autocast(device_type=tail_device.type, enabled=False):
-                return _original(*gpu_args, **gpu_kwargs)
-
-        layer.forward = forward_gpu_fp32
-        layer._musithera_gpu_fp32 = True
-
-    def forward_with_hybrid_layer(*args, **kwargs):
-        hidden_states = kwargs.get("hidden_states")
-        if hidden_states is None and args and torch.is_tensor(args[0]):
-            hidden_states = args[0]
-        if not torch.is_tensor(hidden_states):
-            return original_decoder_forward(*args, **kwargs)
-
-        output_device = hidden_states.device
-        output_dtype = hidden_states.dtype
-        transfer_state.tensor_cache = {}
-        try:
-            output = original_decoder_forward(*args, **kwargs)
-        finally:
-            transfer_state.tensor_cache = None
-        return _map_tensors_to_device_dtype(output, output_device, output_dtype)
-
-    restore_hybrid_placement()
-    decoder.forward = forward_with_hybrid_layer
-    decoder._musithera_cpu_layer_index = layer_index
-    decoder._musithera_cpu_layer_wrapped = True
-
-    # ACE's optional LoRA sanity check moves the decoder wholesale to CUDA FP16.
-    # Preserve its validation, then restore the hybrid execution placement.
-    original_verify = getattr(handler, "_verify_decoder_device_dtype", None)
-    if callable(original_verify):
-        def verify_with_hybrid_layer():
-            original_verify()
-            restore_hybrid_placement()
-        handler._verify_decoder_device_dtype = verify_with_hybrid_layer
-
-    return True
-
-
-def decoder_layer_index(message):
-    match = re.search(r"diffusion decoder[.]layers[.](\d+)(?:[.]|\b)", str(message))
-    return int(match.group(1)) if match else None
-
-
 def profile_needs_decoder_diagnostics(profile):
     return profile == "lyric-tail"
 
@@ -927,13 +764,14 @@ def profile_needs_decoder_diagnostics(profile):
 def recovery_profiles(device, precision, capability, total_vram, task_type=None):
     if device != "cuda":
         return [(device, precision, "native")]
-    # Base/Lego can use the same guarded lyric encoder on compatible
-    # checkpoint layouts. Try the narrow projection guard first, then the
-    # full encoder guard if needed; never patch an unrecognized module.
+    # Pascal cannot reliably execute Base's diffusion decoder in FP16.
+    # Prefer the complete CUDA FP32 model, then retry the task wholly in
+    # system RAM/CPU FP32 if the GPU cannot fit its weights or activations.
     legacy = capability is not None and capability[0] < 8 and precision == "float16"
     if legacy:
-        # The first attempt is already guarded. The wider encoder-only
-        # recovery is memory-compatible in principle, not guaranteed to fit.
+        if task_type in ("lego", "extract", "complete"):
+            return [("cuda", "float32", "native"), ("cpu", "float32", "native")]
+        # Turbo retains its guarded lyric-encoder recovery.
         second = ("cuda", "float32", "native") if total_vram >= 12 * GIB else ("cuda", "float16", "lyric-full")
         return [("cuda", "float16", "lyric-tail"), second, ("cpu", "float32", "native")]
     if precision == "float32":
@@ -954,7 +792,7 @@ def profile_key(request, capability, total_vram, model_name="acestep-v15-turbo")
                     st = file.stat()
                     files.append((component, file.name, st.st_size, st.st_mtime_ns))
         gpu = torch.cuda.get_device_properties(torch.cuda.current_device())
-        identity = [7, model_name, str(root.resolve()), files, sys.version, str(torch.__version__), str(torch.version.cuda),
+        identity = [8, model_name, str(root.resolve()), files, sys.version, str(torch.__version__), str(torch.version.cuda),
                     os.environ.get("ACESTEP_VAE_CHECKPOINT"),
                     gpu.name, capability, total_vram, request["task_type"],
                     math.ceil(request["duration"] / 30), math.ceil(len(request["lyrics"]) / 128),
@@ -1058,7 +896,6 @@ def load_audio_model(device, precision, progress, profile="native", model_name="
     if planner is not None and (model_name != "acestep-v15-turbo" or device == "cpu" or profile != "native" or memory()[1] < 6 * GIB):
         progress.set("Releasing planner before loading audio model")
         release_planner()
-    cpu_decoder_layer = profile.startswith("decoder-layer-cpu-fp32:")
     progress.set(f"Loading ACE Step audio model: {device.upper()} {precision.upper()}")
     # Some newer upstream revisions also accept this environment variable.
     # The verified loader hook handles the documented revision which does not.
@@ -1074,9 +911,7 @@ def load_audio_model(device, precision, progress, profile="native", model_name="
             config_path=model_name,
             device=device,
             offload_to_cpu=device == "cuda",
-            # Keep the DiT on CUDA for its stable prefix. The adaptive profile
-            # places only its numerically unstable block on CPU after loading.
-            offload_dit_to_cpu=device == "cuda" and not cpu_decoder_layer,
+            offload_dit_to_cpu=device == "cuda",
             use_flash_attention=False,
         )
         if not ready:
@@ -1102,16 +937,6 @@ def load_audio_model(device, precision, progress, profile="native", model_name="
             if actual != "float16" or not install_lyric_profile(candidate.model, profile):
                 raise RuntimeError("Requested lyric precision guard unavailable for this checkpoint layout")
             progress.set("Full lyric encoder FP32 active")
-        elif cpu_decoder_layer:
-            layer_index = int(profile.split(":", 1)[1])
-            if actual != "float16":
-                raise RuntimeError("CPU FP32 decoder-tail offload requires CUDA FP16 base weights")
-            # Retain the lyric guard and keep activations from the failing block
-            # through the decoder output head in FP32 on the CPU.
-            install_lyric_profile(candidate.model, "lyric-tail")
-            if not install_decoder_cpu_layer(candidate, layer_index):
-                raise RuntimeError(f"Cannot apply CPU FP32 decoder layer at index {layer_index}")
-            progress.set(f"CPU FP32 diffusion layer {layer_index} offloaded; remaining decoder stays CUDA FP32")
         elif profile != "native":
             raise RuntimeError(f"Unknown numerical stability profile: {profile}")
         if profile != "native":
@@ -1207,15 +1032,17 @@ def render_with_recovery(job, request, mode, seed, index, total, progress, setti
                          initial_device, initial_precision, capability, total_vram,
                          model_name, track_name=None, output_name=None, metadata_name=None):
     profiles = recovery_profiles(initial_device, initial_precision, capability, total_vram, mode)
+    pascal_base_task = (
+        initial_device == "cuda" and capability is not None
+        and capability[0] < 8 and mode in ("lego", "extract", "complete")
+    )
+    recovery_enabled = setting == "auto" or pascal_base_task
     key = profile_key(request, capability, total_vram, model_name) if setting == "auto" and initial_device == "cuda" else None
     if setting == "auto":
         cached = read_profiles().get(key)
-        if (isinstance(cached, (list, tuple)) and len(cached) == 3
-                and cached[0] == "cuda" and cached[1] == "float16"
-                and isinstance(cached[2], str) and cached[2].startswith("decoder-layer-cpu-fp32:")):
-            profiles.insert(0, tuple(cached))
-        else:
-            profiles = ordered_profiles(profiles, cached)
+        profiles = ordered_profiles(profiles, cached)
+    elif pascal_base_task:
+        profiles = profiles[:2]
     else:
         profiles = profiles[:1]
     last_error = None
@@ -1227,8 +1054,7 @@ def render_with_recovery(job, request, mode, seed, index, total, progress, setti
             duration = render_take(job, request, mode, seed, index, total, progress,
                                    track_name, output_name, metadata_name)
             if (device == "cuda" and key
-                    and (profile in ("native", "lyric-tail", "lyric-full")
-                         or profile.startswith("decoder-layer-cpu-fp32:"))
+                    and profile in ("native", "lyric-tail", "lyric-full")
                     and audio_handler.musithera_applied_profile == profile):
                 write_profile(key, (device, precision, profile))
             return duration, device, precision, audio_handler.musithera_applied_profile
@@ -1238,26 +1064,14 @@ def render_with_recovery(job, request, mode, seed, index, total, progress, setti
             out_of_memory = "out of memory" in lowered
             unavailable_guard = (
                 "requested lyric precision guard unavailable" in lowered
-                or "cannot apply cpu fp32 decoder layer" in lowered
             )
             retryable = numerical_failure(message) or out_of_memory or unavailable_guard
             next_position = position + 1
-            failed_layer = decoder_layer_index(message)
-            if (device == "cuda" and failed_layer is not None
-                    and not profile.startswith("decoder-layer-cpu-fp32:")):
-                adaptive = ("cuda", "float16", f"decoder-layer-cpu-fp32:{failed_layer}")
-                if adaptive not in profiles:
-                    profiles.insert(next_position, adaptive)
-            # A failed CPU decoder layer has already tested hybrid execution.
-            # Skip unrelated GPU precision retries and use full CPU FP32.
-            if device == "cuda" and profile.startswith("decoder-layer-cpu-fp32:"):
-                while next_position < len(profiles) and profiles[next_position][0] == "cuda":
-                    next_position += 1
             # CUDA OOM cannot be fixed by another GPU precision profile.
             if out_of_memory and device == "cuda":
                 while next_position < len(profiles) and profiles[next_position][0] == "cuda":
                     next_position += 1
-            if setting != "auto" or not retryable or next_position >= len(profiles):
+            if not recovery_enabled or not retryable or next_position >= len(profiles):
                 if key and retryable:
                     write_profile(key, None)
                 raise
@@ -1274,6 +1088,8 @@ def render_with_recovery(job, request, mode, seed, index, total, progress, setti
             release_audio()
             next_device, next_precision, _ = profiles[next_position]
             reason = message.splitlines()[0][:160]
+            if out_of_memory and device == "cuda" and profiles[next_position][0] == "cpu":
+                progress.set("CUDA VRAM exhausted; releasing GPU weights and retrying with CPU FP32 in system RAM")
             progress.set(
                 f"{model_name} {profile} failed ({reason}); releasing model before retry"
             )
