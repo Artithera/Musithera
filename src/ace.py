@@ -722,9 +722,9 @@ def install_lyric_profile(model, profile):
     return True
 
 
-def install_finite_boundaries(handler):
-    # Only inspect real-valued activations, never masks (which may contain
-    # intentional -inf) or the attention/KV cache. Abort at first observed failure.
+def install_finite_boundaries(handler, decoder_diagnostics=False):
+    # Nested decoder hooks execute before their parents, identifying the first
+    # module that emits a non-finite value. Masks and caches are never inspected.
     def hook(stage):
         def validate(_module, _args, output):
             value = getattr(output, "last_hidden_state", output)
@@ -738,10 +738,75 @@ def install_finite_boundaries(handler):
         ("text encoder", getattr(handler, "text_encoder", None)),
         ("lyric encoder", getattr(encoder, "lyric_encoder", None)),
         ("packed conditioning encoder", encoder),
-        ("diffusion decoder step", getattr(model, "decoder", None)),
     ):
         if isinstance(module, torch.nn.Module):
             module.register_forward_hook(hook(stage))
+    decoder = getattr(model, "decoder", None)
+    if isinstance(decoder, torch.nn.Module):
+        if decoder_diagnostics:
+            for name, module in decoder.named_modules():
+                if name:
+                    module.register_forward_hook(hook(f"diffusion decoder.{name}"))
+        decoder.register_forward_hook(hook("diffusion decoder step"))
+
+
+def _map_floating_tensors(value, dtype):
+    if torch.is_tensor(value):
+        return value.to(dtype=dtype) if value.is_floating_point() else value
+    if isinstance(value, tuple):
+        return tuple(_map_floating_tensors(item, dtype) for item in value)
+    if isinstance(value, list):
+        return [_map_floating_tensors(item, dtype) for item in value]
+    if isinstance(value, dict):
+        return {key: _map_floating_tensors(item, dtype) for key, item in value.items()}
+    return value
+
+
+def install_decoder_layer_fp32(model, layer_index):
+    """Keep one DiT block FP32 on CUDA while returning FP16 activations downstream."""
+    decoder = getattr(model, "decoder", None)
+    layers = getattr(decoder, "layers", None)
+    if not isinstance(layers, torch.nn.ModuleList) or not 0 <= layer_index < len(layers):
+        return False
+    layer = layers[layer_index]
+    if type(layer).__name__ != "AceStepDiTLayer":
+        return False
+    if getattr(layer, "_musithera_fp32", False):
+        return True
+    original = layer.forward
+
+    def forward_fp32(*args, **kwargs):
+        input_dtype = next(
+            (value.dtype for value in args if torch.is_tensor(value) and value.is_floating_point()),
+            None,
+        )
+        if input_dtype is None:
+            input_dtype = next(
+                (value.dtype for value in kwargs.values() if torch.is_tensor(value) and value.is_floating_point()),
+                None,
+            )
+        if input_dtype is None:
+            return original(*args, **kwargs)
+        # Keep this block FP32 for the render; repeated weight conversions per
+        # diffusion step would be expensive. Offload preserves this block's dtype.
+        if next(layer.parameters()).dtype != torch.float32:
+            layer.to(dtype=torch.float32)
+        device_type = next(layer.parameters()).device.type
+        with torch.autocast(device_type=device_type, enabled=False):
+            output = original(
+                *(_map_floating_tensors(value, torch.float32) for value in args),
+                **{key: _map_floating_tensors(value, torch.float32) for key, value in kwargs.items()},
+            )
+        return _map_floating_tensors(output, input_dtype)
+
+    layer.forward = forward_fp32
+    layer._musithera_fp32 = True
+    return True
+
+
+def decoder_layer_index(message):
+    match = re.search(r"diffusion decoder[.]layers[.](\\d+)(?:[.]|\\b)", str(message))
+    return int(match.group(1)) if match else None
 
 
 def recovery_profiles(device, precision, capability, total_vram, task_type=None):
@@ -908,17 +973,26 @@ def load_audio_model(device, precision, progress, profile="native", model_name="
         if weight is None or str(weight.dtype).removeprefix("torch.") != actual:
             raise RuntimeError("ACE Step main model weight precision does not match the requested runtime precision")
         applied = profile
-        if profile != "native":
+        if profile == "lyric-tail":
             if actual == "float16" and install_lyric_profile(candidate.model, profile):
-                progress.set("FP32 lyric projection active" if profile == "lyric-tail" else "Full lyric encoder FP32 active")
-            elif profile == "lyric-tail":
+                progress.set("FP32 lyric projection active")
+            else:
                 # Newer upstream versions may already contain their own guard.
-                # Do not overwrite their custom projections or reject native inference.
                 applied = "native"
                 progress.set("Local lyric projection guard unavailable; using installed model implementation")
-            else:
+        elif profile == "lyric-full":
+            if actual != "float16" or not install_lyric_profile(candidate.model, profile):
                 raise RuntimeError("Requested lyric precision guard unavailable for this checkpoint layout")
-            install_finite_boundaries(candidate)
+            progress.set("Full lyric encoder FP32 active")
+        elif profile.startswith("decoder-layer-fp32:"):
+            layer_index = int(profile.split(":", 1)[1])
+            if actual != "float16" or not install_decoder_layer_fp32(candidate.model, layer_index):
+                raise RuntimeError(f"Cannot apply selective FP32 to ACE Step DiT layer {layer_index}")
+            progress.set(f"Selective FP32 diffusion layer {layer_index} active")
+        elif profile != "native":
+            raise RuntimeError(f"Unknown numerical stability profile: {profile}")
+        if profile != "native":
+            install_finite_boundaries(candidate, decoder_diagnostics=profile == "lyric-tail")
         candidate.musithera_applied_profile = applied
         audio_handler = candidate
         audio_device, audio_precision, audio_profile, audio_model_name = device, precision, profile, model_name
@@ -1020,7 +1094,8 @@ def render_with_recovery(job, request, mode, seed, index, total, progress, setti
             load_audio_model(device, precision, progress, profile, model_name)
             duration = render_take(job, request, mode, seed, index, total, progress,
                                    track_name, output_name, metadata_name)
-            if device == "cuda" and key and audio_handler.musithera_applied_profile == profile:
+            if (device == "cuda" and key and profile in ("native", "lyric-tail", "lyric-full")
+                    and audio_handler.musithera_applied_profile == profile):
                 write_profile(key, (device, precision, profile))
             return duration, device, precision, audio_handler.musithera_applied_profile
         except Exception as exc:
@@ -1030,8 +1105,18 @@ def render_with_recovery(job, request, mode, seed, index, total, progress, setti
             unavailable_guard = "requested lyric precision guard unavailable" in lowered
             retryable = numerical_failure(message) or out_of_memory or unavailable_guard
             next_position = position + 1
-            # Wider FP32 encoder recovery cannot solve a CUDA allocation
-            # failure. Skip any remaining CUDA profile and go directly to CPU.
+            failed_layer = decoder_layer_index(message)
+            if (device == "cuda" and failed_layer is not None
+                    and not profile.startswith("decoder-layer-fp32:")):
+                adaptive = ("cuda", "float16", f"decoder-layer-fp32:{failed_layer}")
+                if adaptive not in profiles:
+                    profiles.insert(next_position, adaptive)
+            # A failed selective block has already tested the targeted GPU
+            # recovery. Skip the unrelated lyric-only retry and go to CPU.
+            if device == "cuda" and profile.startswith("decoder-layer-fp32:"):
+                while next_position < len(profiles) and profiles[next_position][0] == "cuda":
+                    next_position += 1
+            # CUDA OOM cannot be fixed by another GPU precision profile.
             if out_of_memory and device == "cuda":
                 while next_position < len(profiles) and profiles[next_position][0] == "cuda":
                     next_position += 1
