@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 SOURCE = Path(__file__).resolve().parents[1] / 'src' / 'ace.py'
-FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning', '_mentions_any', '_negates_any', 'plan_stem_tracks', 'stem_track_caption', 'lego_instruction', '_seed_for_stem'}
+FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning', '_mentions_any', '_negates_any', 'plan_stem_tracks', 'stem_track_caption', 'lego_instruction', '_seed_for_stem', 'recovery_profiles', 'lyrics_for_stem'}
 
 
 class ConditioningTests(unittest.TestCase):
@@ -321,6 +321,37 @@ class ConditioningTests(unittest.TestCase):
             request['duration'] = 600.1
             with self.subTest(task=task), self.assertRaises(ValueError):
                 validate(request)
+
+    def test_pascal_base_stem_tasks_use_guarded_cuda_recovery(self):
+        expected = [
+            ('cuda', 'float16', 'lyric-tail'),
+            ('cuda', 'float16', 'lyric-full'),
+            ('cpu', 'float32', 'native'),
+        ]
+        for task in ('lego', 'extract', 'complete'):
+            with self.subTest(task=task):
+                self.assertEqual(
+                    self.ns['recovery_profiles'](
+                        'cuda', 'float16', (6, 1), 8 * self.ns['GIB'], task
+                    ),
+                    expected,
+                )
+
+    def test_non_pascal_stem_recovery_keeps_native_cuda_first(self):
+        self.assertEqual(
+            self.ns['recovery_profiles'](
+                'cuda', 'float16', (8, 6), 8 * self.ns['GIB'], 'lego'
+            ),
+            [('cuda', 'float16', 'native'), ('cpu', 'float32', 'native')],
+        )
+
+    def test_instrumental_stems_skip_lyric_conditioning(self):
+        select = self.ns['lyrics_for_stem']
+        self.assertEqual(select('drums', '[Instrumental]'), '')
+        self.assertEqual(select('bass', 'unneeded lyrics'), '')
+        self.assertEqual(select('vocals', 'Keep the supplied lyrics'), 'Keep the supplied lyrics')
+        self.assertEqual(select('backing_vocals', 'Harmony lyrics'), 'Harmony lyrics')
+        self.assertEqual(select('vocals', None), '')
 
     def test_invalid_limits(self):
         for key, value in [('caption', 'x' * 513), ('lyrics', 'x' * 4097), ('duration', 601), ('bpm', 301)]:
