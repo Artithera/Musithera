@@ -13,7 +13,7 @@ except ImportError:
     torch = None
 
 SOURCE = Path(__file__).resolve().parents[1] / 'src' / 'ace.py'
-FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning', '_mentions_any', '_negates_any', 'plan_stem_tracks', 'stem_track_caption', 'lego_instruction', '_seed_for_stem', 'recovery_profiles', 'lyrics_for_stem', 'profile_needs_decoder_diagnostics', 'ordered_profiles'}
+FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning', '_mentions_any', '_negates_any', 'plan_stem_tracks', 'stem_track_caption', 'lego_instruction', '_seed_for_stem', 'recovery_profiles', 'lyrics_for_stem', 'profile_needs_decoder_diagnostics', 'ordered_profiles', 'plan_cuda_layer_prefix'}
 
 
 class ProgressLoggingTests(unittest.TestCase):
@@ -374,19 +374,26 @@ class ConditioningTests(unittest.TestCase):
         self.assertEqual(order(profiles, cached), profiles)
         self.assertEqual(order(profiles, cached, allow_cpu=True), [profiles[1]])
 
-    def test_pascal_base_stem_tasks_start_with_cuda_fp32_then_cpu_fp32(self):
+    def test_pascal_base_stem_tasks_use_mixed_cuda_cpu_fp32(self):
         expected = [
-            ('cuda', 'float32', 'native'),
+            ('cuda', 'float32', 'mixed-cpu-fp32'),
             ('cpu', 'float32', 'native'),
         ]
         for task in ('lego', 'extract', 'complete'):
             with self.subTest(task=task):
-                self.assertEqual(
-                    self.ns['recovery_profiles'](
-                        'cuda', 'float16', (6, 1), 8 * self.ns['GIB'], task
-                    ),
-                    expected,
-                )
+                for precision in ('float16', 'float32'):
+                    self.assertEqual(
+                        self.ns['recovery_profiles'](
+                            'cuda', precision, (6, 1), 8 * self.ns['GIB'], task
+                        ),
+                        expected,
+                    )
+
+    def test_cuda_layer_prefix_reserves_runtime_headroom(self):
+        count, used = self.ns['plan_cuda_layer_prefix']([100, 200, 300, 400], 1000, 300)
+        self.assertEqual((count, used), (2, 300))
+        count, used = self.ns['plan_cuda_layer_prefix']([100, 200, 300], 1000, 300, 1)
+        self.assertEqual((count, used), (1, 100))
 
     def test_pascal_turbo_tasks_keep_guarded_lyric_recovery(self):
         self.assertEqual(
@@ -473,6 +480,104 @@ class DecoderDiagnosticsTests(unittest.TestCase):
             self.assertEqual(len(layer[0]._forward_hooks), 0)
             self.assertEqual(len(layer[1]._forward_hooks), 0)
         self.assertEqual(len(decoder.output._forward_hooks), 0)
+
+
+
+@unittest.skipIf(torch is None, "PyTorch is required for mixed decoder tests")
+class MixedDecoderDispatchTests(unittest.TestCase):
+    def test_layer_dispatch_preserves_fp32_and_opaque_cache_objects(self):
+        import threading
+
+        tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
+        wanted = {
+            '_map_tensors_to_device_dtype',
+            '_is_cuda_oom',
+            'install_decoder_layer_dispatch',
+        }
+        nodes = [
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name in wanted
+        ]
+        namespace = {
+            'torch': torch,
+            'threading': threading,
+            '_offload_mixed_decoder_suffix_to_cpu': lambda *_args: 0,
+        }
+        exec(
+            compile(ast.Module(body=nodes, type_ignores=[]), str(SOURCE), 'exec'),
+            namespace,
+        )
+
+        class AceStepDiTLayer(torch.nn.Module):
+            def __init__(self, multiplier):
+                super().__init__()
+                self.multiplier = torch.nn.Parameter(torch.tensor(multiplier, dtype=torch.float32))
+                self.received_cache = None
+
+            def forward(
+                self, hidden_states, position_embeddings, timestep_proj,
+                attention_mask, position_ids, past_key_value, *args, **kwargs
+            ):
+                self.received_cache = past_key_value
+                return (hidden_states * self.multiplier,)
+
+        class Decoder(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = torch.nn.ModuleList([
+                    AceStepDiTLayer(2.0),
+                    AceStepDiTLayer(0.5),
+                    AceStepDiTLayer(1.0),
+                ])
+
+            def forward(self, hidden_states, past_key_values=None):
+                for layer in self.layers:
+                    hidden_states = layer(
+                        hidden_states, None, None, None, None, past_key_values
+                    )[0]
+                return hidden_states, past_key_values
+
+        decoder = Decoder()
+        cache = types.SimpleNamespace(marker=torch.tensor([3.0]))
+        state = {
+            'layers': decoder.layers,
+            'layer_devices': ['cpu', 'cpu', 'cpu'],
+            'output_device': 'cpu',
+        }
+        self.assertTrue(namespace['install_decoder_layer_dispatch'](decoder, state))
+        output, returned_cache = decoder(
+            hidden_states=torch.tensor([[80000.0]], dtype=torch.float32),
+            past_key_values=cache,
+        )
+        self.assertTrue(torch.isfinite(output).all().item())
+        self.assertEqual(output.dtype, torch.float32)
+        self.assertAlmostEqual(output.item(), 80000.0, delta=0.1)
+        self.assertIs(returned_cache, cache)
+        self.assertTrue(all(layer.received_cache is cache for layer in decoder.layers))
+        self.assertTrue(all(layer.multiplier.dtype == torch.float32 for layer in decoder.layers))
+
+    def test_cross_attention_cache_reset_is_limited_to_moved_layers(self):
+        tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
+        node = next(
+            node for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == '_clear_cross_attention_cache'
+        )
+        namespace = {}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), str(SOURCE), 'exec'), namespace)
+        original = [torch.tensor([float(i)]) for i in range(3)]
+        layers = [
+            types.SimpleNamespace(keys=value, values=value.clone())
+            for value in original
+        ]
+        cache = types.SimpleNamespace(
+            cross_attention_cache=types.SimpleNamespace(layers=layers),
+            is_updated={0: True, 1: True, 2: True},
+        )
+        self.assertTrue(namespace['_clear_cross_attention_cache'](cache, [1, 2]))
+        self.assertIs(layers[0].keys, original[0])
+        self.assertIsNone(layers[1].keys)
+        self.assertIsNone(layers[2].keys)
+        self.assertEqual(cache.is_updated, {0: True, 1: False, 2: False})
 
 
 class RenderTakeDurationTests(unittest.TestCase):
@@ -605,7 +710,8 @@ class RenderRecoveryTests(unittest.TestCase):
                 progress.set(f"Loaded {profile}"),
             ),
             'render_take': render_take,
-            'write_profile': lambda *_args: None,
+            'offload_last_mixed_decoder_layer': lambda *_args: True,
+            'write_profile': lambda *_args, **_kwargs: None,
             'release_audio': lambda: None,
             'audio_handler': types.SimpleNamespace(musithera_applied_profile='native'),
             'numerical_failure': lambda message: ('nan or inf latent' in message.casefold() or 'non-finite' in message.casefold()),
@@ -663,6 +769,16 @@ class RenderRecoveryTests(unittest.TestCase):
         self.assertEqual(devices, ['cuda', 'cpu'])
         self.assertEqual(profiles, ['native', 'native'])
         self.assertTrue(any('CUDA VRAM exhausted' in message for message in progress))
+
+    def test_mixed_decoder_oom_offloads_more_layers_before_retry(self):
+        result, devices, profiles, _log, progress = self.invoke(
+            [('cuda', 'float32', 'mixed-cpu-fp32'), ('cpu', 'float32', 'native')],
+            'CUDA out of memory in decoder execution',
+        )
+        self.assertEqual(result, (30.0, 'cuda', 'float32', 'native'))
+        self.assertEqual(devices, ['cuda', 'cuda'])
+        self.assertEqual(profiles, ['mixed-cpu-fp32', 'mixed-cpu-fp32'])
+        self.assertTrue(any('offloaded another FP32 decoder layer' in message for message in progress))
 
     def test_cuda_oom_skips_wider_gpu_retry(self):
         result, devices, _profiles, _log, _progress = self.invoke(

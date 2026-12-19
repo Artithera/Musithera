@@ -13,6 +13,7 @@ import re
 import sys
 import threading
 import traceback
+from contextlib import nullcontext
 from pathlib import Path
 
 # The adapter runs from a temporary script; import the selected installation.
@@ -757,6 +758,450 @@ def install_finite_boundaries(handler, decoder_diagnostics=False):
         decoder.register_forward_hook(hook("diffusion decoder step"))
 
 
+
+def _map_tensors_to_device_dtype(value, device, dtype, cache=None):
+    """Move nested tensors while leaving opaque cache objects intact."""
+    if torch.is_tensor(value):
+        key = (id(value), str(device), dtype)
+        if cache is not None and key in cache:
+            return cache[key]
+        target_dtype = dtype if value.is_floating_point() else value.dtype
+        moved = value.to(device=device, dtype=target_dtype)
+        if cache is not None:
+            cache[key] = moved
+        return moved
+    if isinstance(value, tuple):
+        return tuple(_map_tensors_to_device_dtype(x, device, dtype, cache) for x in value)
+    if isinstance(value, list):
+        return [_map_tensors_to_device_dtype(x, device, dtype, cache) for x in value]
+    if isinstance(value, dict):
+        return {k: _map_tensors_to_device_dtype(v, device, dtype, cache) for k, v in value.items()}
+    return value
+
+
+def _module_tensor_bytes(module):
+    if torch.is_tensor(module):
+        return module.numel() * module.element_size()
+    if not isinstance(module, torch.nn.Module):
+        return 0
+    tensors = list(module.parameters()) + list(module.buffers())
+    seen = set()
+    total = 0
+    for tensor in tensors:
+        if id(tensor) not in seen:
+            seen.add(id(tensor))
+            total += tensor.numel() * tensor.element_size()
+    return total
+
+
+def _module_needs_placement(module, device):
+    target = torch.device(device)
+    return any(
+        tensor.device.type != target.type
+        or (tensor.is_floating_point() and tensor.dtype != torch.float32)
+        for tensor in list(module.parameters()) + list(module.buffers())
+    )
+
+
+def plan_cuda_layer_prefix(layer_sizes, free_bytes, reserve_bytes, max_layers=None):
+    """Choose the largest contiguous FP32 layer prefix while preserving headroom."""
+    limit = len(layer_sizes) if max_layers is None else min(len(layer_sizes), max(0, int(max_layers)))
+    used = 0
+    count = 0
+    for size in layer_sizes[:limit]:
+        size = max(0, int(size))
+        if free_bytes - used < reserve_bytes + size:
+            break
+        used += size
+        count += 1
+    return count, used
+
+
+def _clear_cross_attention_cache(past_key_values, layer_indices):
+    """Invalidate only cache entries belonging to decoder layers being migrated."""
+    if past_key_values is None:
+        return True
+    cross_cache = getattr(past_key_values, "cross_attention_cache", None)
+    updated = getattr(past_key_values, "is_updated", None)
+    layers = getattr(cross_cache, "layers", None)
+    if layers is None or updated is None or not hasattr(updated, "__setitem__"):
+        return False
+    indices = tuple(dict.fromkeys(int(i) for i in layer_indices))
+    for index in indices:
+        if index < 0:
+            return False
+        if index < len(layers):
+            layer_cache = layers[index]
+            if layer_cache is not None and (
+                not hasattr(layer_cache, "keys") or not hasattr(layer_cache, "values")
+            ):
+                return False
+    for index in indices:
+        if index < len(layers) and layers[index] is not None:
+            layers[index].keys = None
+            layers[index].values = None
+        updated[index] = False
+    return True
+
+
+def _is_cuda_oom(error):
+    oom_type = getattr(torch.cuda, "OutOfMemoryError", None)
+    return (
+        (oom_type is not None and isinstance(error, oom_type))
+        or "out of memory" in str(error).casefold()
+    )
+
+
+def _offload_mixed_decoder_suffix_to_cpu(handler, start_index, past_key_values=None):
+    state = getattr(handler, "_musithera_mixed_device_map", None)
+    if not isinstance(state, dict):
+        return 0
+    devices = state["layer_devices"]
+    indices = [i for i in range(max(0, int(start_index)), len(devices)) if devices[i] == "cuda"]
+    if not indices or state["gpu_layer_count"] - len(indices) < 1:
+        return 0
+
+    required_bytes = sum(state["layer_bytes"][i] for i in indices)
+    total_ram, available_ram = memory()
+    ram_reserve = max(GIB, int(total_ram * 0.08)) + 512 * 1024 ** 2 if total_ram else 0
+    if total_ram and available_ram < required_bytes + ram_reserve:
+        return 0
+    if not _clear_cross_attention_cache(past_key_values, indices):
+        return 0
+
+    try:
+        torch.cuda.synchronize()
+    except RuntimeError:
+        pass
+
+    moved = []
+    for index in indices:
+        try:
+            state["layers"][index].to(device="cpu", dtype=torch.float32)
+        except Exception:
+            break
+        devices[index] = "cpu"
+        moved.append(index)
+    if not moved:
+        return 0
+
+    try:
+        torch.cuda.empty_cache()
+    except RuntimeError:
+        pass
+    state["gpu_layer_count"] = sum(device == "cuda" for device in devices)
+    handler.musithera_applied_profile = f"mixed-cpu-fp32:{state['gpu_layer_count']}"
+    state["progress"].set(
+        f"VRAM pressure: moved {len(moved)} decoder layer(s) to CPU FP32; "
+        f"{state['gpu_layer_count']} remain on CUDA"
+    )
+    return len(moved)
+
+
+def offload_last_mixed_decoder_layer(handler):
+    """Free one more GPU layer after an OOM outside a decoder block."""
+    state = getattr(handler, "_musithera_mixed_device_map", None)
+    if not isinstance(state, dict) or state["gpu_layer_count"] <= 1:
+        return False
+    indices = [i for i, device in enumerate(state["layer_devices"]) if device == "cuda"]
+    if not indices:
+        return False
+    return bool(_offload_mixed_decoder_suffix_to_cpu(handler, indices[-1]))
+
+
+def install_decoder_layer_dispatch(decoder, state):
+    """Dispatch ACE transformer blocks to their persistent FP32 CPU/GPU placement."""
+    if getattr(decoder, "_musithera_layer_dispatch", False):
+        return False
+    layers = state["layers"]
+    local = threading.local()
+    original_decoder_forward = decoder.forward
+    original_layer_forwards = [layer.forward for layer in layers]
+
+    for index, layer in enumerate(layers):
+        original_layer_forward = original_layer_forwards[index]
+
+        def forward_on_resident_device(*args, _index=index, _forward=original_layer_forward, **kwargs):
+            cache = getattr(local, "tensor_cache", None)
+            if cache is None:
+                cache = {}
+            target = state["layer_devices"][_index]
+            mapped_args = tuple(
+                _map_tensors_to_device_dtype(value, target, torch.float32, cache)
+                for value in args
+            )
+            mapped_kwargs = {
+                key: _map_tensors_to_device_dtype(value, target, torch.float32, cache)
+                for key, value in kwargs.items()
+            }
+            try:
+                with torch.autocast(device_type=torch.device(target).type, enabled=False):
+                    outputs = _forward(*mapped_args, **mapped_kwargs)
+            except Exception as exc:
+                if target != "cuda" or not _is_cuda_oom(exc):
+                    raise
+                past = kwargs.get("past_key_value")
+                if past is None and len(args) > 5:
+                    past = args[5]
+                if not _offload_mixed_decoder_suffix_to_cpu(state["handler"], _index, past):
+                    raise
+                target = state["layer_devices"][_index]
+                mapped_args = tuple(
+                    _map_tensors_to_device_dtype(value, target, torch.float32, cache)
+                    for value in args
+                )
+                mapped_kwargs = {
+                    key: _map_tensors_to_device_dtype(value, target, torch.float32, cache)
+                    for key, value in kwargs.items()
+                }
+                with torch.autocast(device_type="cpu", enabled=False):
+                    outputs = _forward(*mapped_args, **mapped_kwargs)
+
+            next_device = (
+                state["layer_devices"][_index + 1]
+                if _index + 1 < len(state["layer_devices"])
+                else getattr(local, "output_device", state["output_device"])
+            )
+            return _map_tensors_to_device_dtype(outputs, next_device, torch.float32, cache)
+
+        layer.forward = forward_on_resident_device
+
+    def forward_with_mixed_layers(*args, **kwargs):
+        hidden = kwargs.get("hidden_states")
+        if hidden is None and args and torch.is_tensor(args[0]):
+            hidden = args[0]
+        previous_cache = getattr(local, "tensor_cache", None)
+        previous_output = getattr(local, "output_device", None)
+        local.tensor_cache = {}
+        local.output_device = hidden.device if torch.is_tensor(hidden) else torch.device(state["output_device"])
+        try:
+            with torch.autocast(device_type=local.output_device.type, enabled=False):
+                return original_decoder_forward(*args, **kwargs)
+        finally:
+            local.tensor_cache = previous_cache
+            local.output_device = previous_output
+
+    decoder.forward = forward_with_mixed_layers
+    decoder._musithera_layer_dispatch = True
+    state["original_decoder_forward"] = original_decoder_forward
+    state["original_layer_forwards"] = original_layer_forwards
+    return True
+
+
+def restore_decoder_layer_dispatch(decoder, state):
+    if not getattr(decoder, "_musithera_layer_dispatch", False):
+        return
+    decoder.forward = state["original_decoder_forward"]
+    for layer, original in zip(state["layers"], state["original_layer_forwards"]):
+        layer.forward = original
+    delattr(decoder, "_musithera_layer_dispatch")
+
+
+def install_mixed_decoder_offload(handler, progress, max_cuda_layers=None):
+    """Keep a VRAM-budgeted FP32 decoder prefix on CUDA and overflow layers in system RAM."""
+    if handler.device != "cuda" or not torch.cuda.is_available():
+        return None
+    model = getattr(handler, "model", None)
+    decoder = getattr(model, "decoder", None)
+    layers = getattr(decoder, "layers", None)
+    if (
+        not isinstance(model, torch.nn.Module)
+        or not isinstance(decoder, torch.nn.Module)
+        or not isinstance(layers, torch.nn.ModuleList)
+        or not len(layers)
+        or not callable(getattr(model, "prepare_condition", None))
+    ):
+        return None
+
+    names = (
+        "proj_in", "time_embed", "time_embed_r", "condition_embedder",
+        "rotary_emb", "norm_out", "proj_out",
+    )
+    auxiliary = [getattr(decoder, name, None) for name in names]
+    scale_shift = getattr(decoder, "scale_shift_table", None)
+    null_condition = getattr(model, "null_condition_emb", None)
+    if (
+        any(not isinstance(module, torch.nn.Module) for module in auxiliary)
+        or not torch.is_tensor(scale_shift)
+        or not torch.is_tensor(null_condition)
+    ):
+        return None
+    try:
+        signature = inspect.signature(layers[0].forward)
+        if not {"hidden_states", "position_embeddings", "past_key_value"}.issubset(signature.parameters):
+            return None
+    except (TypeError, ValueError):
+        return None
+
+    model.to(device="cpu", dtype=torch.float32)
+    if any(parameter.is_floating_point() and parameter.dtype != torch.float32 for parameter in model.parameters()):
+        return None
+
+    layer_bytes = [_module_tensor_bytes(layer) for layer in layers]
+    auxiliary_bytes = (
+        sum(_module_tensor_bytes(module) for module in auxiliary)
+        + _module_tensor_bytes(scale_shift)
+        + _module_tensor_bytes(null_condition)
+    )
+    transient_bytes = 0
+    for module in (getattr(handler, "text_encoder", None), getattr(handler, "vae", None)):
+        if isinstance(module, torch.nn.Module):
+            try:
+                first = next(module.parameters())
+            except StopIteration:
+                first = None
+            if first is not None and first.device.type == "cpu":
+                transient_bytes = max(transient_bytes, _module_tensor_bytes(module))
+
+    try:
+        free_bytes, total_vram = torch.cuda.mem_get_info()
+    except (RuntimeError, AttributeError):
+        return None
+    reserve_bytes = max(
+        GIB,
+        int(total_vram * 0.12),
+        transient_bytes + 512 * 1024 ** 2,
+    ) + 256 * 1024 ** 2
+    if free_bytes < auxiliary_bytes + reserve_bytes:
+        progress.set("Insufficient VRAM headroom for mixed FP32 decoder placement")
+        return None
+
+    moved_auxiliary = []
+    try:
+        for module in auxiliary:
+            module.to(device="cuda", dtype=torch.float32)
+            moved_auxiliary.append(module)
+        with torch.no_grad():
+            scale_shift.data = scale_shift.data.to(device="cuda", dtype=torch.float32)
+            null_condition.data = null_condition.data.to(device="cuda", dtype=torch.float32)
+        free_after_auxiliary, _ = torch.cuda.mem_get_info()
+        planned_count, _ = plan_cuda_layer_prefix(
+            layer_bytes, free_after_auxiliary, reserve_bytes, max_cuda_layers
+        )
+        gpu_count = 0
+        for index in range(planned_count):
+            try:
+                layers[index].to(device="cuda", dtype=torch.float32)
+                free_after_layer, _ = torch.cuda.mem_get_info()
+                if free_after_layer < reserve_bytes:
+                    layers[index].to(device="cpu", dtype=torch.float32)
+                    break
+                gpu_count += 1
+            except Exception as exc:
+                layers[index].to(device="cpu", dtype=torch.float32)
+                try:
+                    torch.cuda.empty_cache()
+                except RuntimeError:
+                    pass
+                progress.set(f"Stopped GPU layer placement at layer {index}: {str(exc).splitlines()[0][:120]}")
+                break
+    except Exception:
+        for layer in layers:
+            layer.to(device="cpu", dtype=torch.float32)
+        for module in moved_auxiliary:
+            module.to(device="cpu", dtype=torch.float32)
+        with torch.no_grad():
+            scale_shift.data = scale_shift.data.to(device="cpu", dtype=torch.float32)
+            null_condition.data = null_condition.data.to(device="cpu", dtype=torch.float32)
+        torch.cuda.empty_cache()
+        return None
+
+    if gpu_count == 0:
+        for module in moved_auxiliary:
+            module.to(device="cpu", dtype=torch.float32)
+        with torch.no_grad():
+            scale_shift.data = scale_shift.data.to(device="cpu", dtype=torch.float32)
+            null_condition.data = null_condition.data.to(device="cpu", dtype=torch.float32)
+        torch.cuda.empty_cache()
+        progress.set("No complete FP32 decoder layer fits within the reserved VRAM budget")
+        return None
+
+    state = {
+        "handler": handler,
+        "layers": layers,
+        "layer_bytes": layer_bytes,
+        "layer_devices": ["cuda"] * gpu_count + ["cpu"] * (len(layers) - gpu_count),
+        "gpu_layer_count": gpu_count,
+        "auxiliary": auxiliary,
+        "scale_shift": scale_shift,
+        "null_condition": null_condition,
+        "progress": progress,
+        "output_device": "cuda",
+    }
+    original_prepare = model.prepare_condition
+    original_load_context = handler._load_model_context
+    original_verifier = getattr(handler, "_verify_decoder_device_dtype", None)
+
+    def restore_mixed_placement():
+        for index, layer in enumerate(layers):
+            if _module_needs_placement(layer, state["layer_devices"][index]):
+                layer.to(device=state["layer_devices"][index], dtype=torch.float32)
+        for module in auxiliary:
+            if _module_needs_placement(module, "cuda"):
+                module.to(device="cuda", dtype=torch.float32)
+        if scale_shift.device.type != "cuda" or scale_shift.dtype != torch.float32:
+            with torch.no_grad():
+                scale_shift.data = scale_shift.data.to(device="cuda", dtype=torch.float32)
+        if null_condition.device.type != "cuda" or null_condition.dtype != torch.float32:
+            with torch.no_grad():
+                null_condition.data = null_condition.data.to(device="cuda", dtype=torch.float32)
+        state["layer_bytes"] = [_module_tensor_bytes(layer) for layer in layers]
+        state["gpu_layer_count"] = sum(device == "cuda" for device in state["layer_devices"])
+        handler.musithera_applied_profile = f"mixed-cpu-fp32:{state['gpu_layer_count']}"
+
+    try:
+        if not install_decoder_layer_dispatch(decoder, state):
+            raise RuntimeError("ACE decoder forward is already wrapped")
+
+        def prepare_condition_on_cpu(*args, **kwargs):
+            cpu_args = _map_tensors_to_device_dtype(args, "cpu", torch.float32)
+            cpu_kwargs = {
+                key: _map_tensors_to_device_dtype(value, "cpu", torch.float32)
+                for key, value in kwargs.items()
+            }
+            with torch.autocast(device_type="cpu", enabled=False):
+                output = original_prepare(*cpu_args, **cpu_kwargs)
+            return _map_tensors_to_device_dtype(output, "cuda", torch.float32)
+
+        def mixed_model_context(model_name):
+            if model_name == "model":
+                return nullcontext()
+            return original_load_context(model_name)
+
+        model.prepare_condition = prepare_condition_on_cpu
+        handler._load_model_context = mixed_model_context
+        handler._verify_decoder_device_dtype = restore_mixed_placement
+        handler._musithera_mixed_device_map = state
+        model._musithera_mixed_device_map = state
+        restore_mixed_placement()
+        progress.set(
+            f"FP32 mixed decoder active: {gpu_count}/{len(layers)} layers on CUDA, "
+            f"{len(layers) - gpu_count} on CPU; reserving {reserve_bytes / GIB:.2f} GiB VRAM"
+        )
+        return state
+    except Exception:
+        model.prepare_condition = original_prepare
+        handler._load_model_context = original_load_context
+        if original_verifier is not None:
+            handler._verify_decoder_device_dtype = original_verifier
+        elif hasattr(handler, "_verify_decoder_device_dtype"):
+            delattr(handler, "_verify_decoder_device_dtype")
+        restore_decoder_layer_dispatch(decoder, state)
+        for layer in layers:
+            layer.to(device="cpu", dtype=torch.float32)
+        for module in auxiliary:
+            module.to(device="cpu", dtype=torch.float32)
+        with torch.no_grad():
+            scale_shift.data = scale_shift.data.to(device="cpu", dtype=torch.float32)
+            null_condition.data = null_condition.data.to(device="cpu", dtype=torch.float32)
+        torch.cuda.empty_cache()
+        return None
+
+
+def decoder_profile_family(profile):
+    return "mixed-cpu-fp32" if str(profile).startswith("mixed-cpu-fp32") else profile
+
+
 def profile_needs_decoder_diagnostics(profile):
     return profile == "lyric-tail"
 
@@ -764,6 +1209,8 @@ def profile_needs_decoder_diagnostics(profile):
 def recovery_profiles(device, precision, capability, total_vram, task_type=None):
     if device != "cuda":
         return [(device, precision, "native")]
+    if task_type in ("lego", "extract", "complete") and capability is not None and capability[0] < 8:
+        return [("cuda", "float32", "mixed-cpu-fp32"), ("cpu", "float32", "native")]
     # Pascal cannot reliably execute Base's diffusion decoder in FP16.
     # Prefer the complete CUDA FP32 model, then retry the task wholly in
     # system RAM/CPU FP32 if the GPU cannot fit its weights or activations.
@@ -792,7 +1239,7 @@ def profile_key(request, capability, total_vram, model_name="acestep-v15-turbo")
                     st = file.stat()
                     files.append((component, file.name, st.st_size, st.st_mtime_ns))
         gpu = torch.cuda.get_device_properties(torch.cuda.current_device())
-        identity = [8, model_name, str(root.resolve()), files, sys.version, str(torch.__version__), str(torch.version.cuda),
+        identity = [9, model_name, str(root.resolve()), files, sys.version, str(torch.__version__), str(torch.version.cuda),
                     os.environ.get("ACESTEP_VAE_CHECKPOINT"),
                     gpu.name, capability, total_vram, request["task_type"],
                     math.ceil(request["duration"] / 30), math.ceil(len(request["lyrics"]) / 128),
@@ -891,7 +1338,8 @@ def numerical_failure(message):
 
 def load_audio_model(device, precision, progress, profile="native", model_name="acestep-v15-turbo"):
     global audio_handler, audio_device, audio_precision, audio_profile, audio_model_name
-    if audio_handler is not None and (audio_device, audio_precision, audio_profile, audio_model_name) != (device, precision, profile, model_name):
+    normalized_profile = decoder_profile_family(profile)
+    if audio_handler is not None and (audio_device, audio_precision, audio_profile, audio_model_name) != (device, precision, normalized_profile, model_name):
         progress.set("Releasing previous inference configuration")
         release_audio()
     if audio_handler is not None:
@@ -941,6 +1389,18 @@ def load_audio_model(device, precision, progress, profile="native", model_name="
             if actual != "float16" or not install_lyric_profile(candidate.model, profile):
                 raise RuntimeError("Requested lyric precision guard unavailable for this checkpoint layout")
             progress.set("Full lyric encoder FP32 active")
+        elif decoder_profile_family(profile) == "mixed-cpu-fp32":
+            if device != "cuda" or actual != "float32":
+                raise RuntimeError("Mixed decoder offload requires CUDA FP32 model weights")
+            max_cuda_layers = None
+            if ":" in profile:
+                try:
+                    max_cuda_layers = int(profile.rsplit(":", 1)[1])
+                except ValueError as exc:
+                    raise RuntimeError("Invalid cached mixed decoder layer count") from exc
+            if install_mixed_decoder_offload(candidate, progress, max_cuda_layers) is None:
+                raise RuntimeError("Mixed FP32 decoder placement unavailable under the current memory budget")
+            applied = candidate.musithera_applied_profile
         elif profile != "native":
             raise RuntimeError(f"Unknown numerical stability profile: {profile}")
         if profile != "native":
@@ -950,7 +1410,7 @@ def load_audio_model(device, precision, progress, profile="native", model_name="
             )
         candidate.musithera_applied_profile = applied
         audio_handler = candidate
-        audio_device, audio_precision, audio_profile, audio_model_name = device, precision, profile, model_name
+        audio_device, audio_precision, audio_profile, audio_model_name = device, precision, normalized_profile, model_name
         progress.set(f"Initialized {device.upper()} inference with {actual.upper()} weights")
     finally:
         if previous is None:
@@ -1044,7 +1504,12 @@ def render_with_recovery(job, request, mode, seed, index, total, progress, setti
     key = profile_key(request, capability, total_vram, model_name) if initial_device == "cuda" and (setting == "auto" or pascal_base_task) else None
     if setting == "auto" or pascal_base_task:
         cached = read_profiles().get(key)
-        profiles = ordered_profiles(profiles, cached, allow_cpu=pascal_base_task)
+        if (pascal_base_task and isinstance(cached, (list, tuple)) and len(cached) == 3
+                and cached[0] == "cuda" and cached[1] == "float32"
+                and isinstance(cached[2], str) and cached[2].startswith("mixed-cpu-fp32:")):
+            profiles = [tuple(cached), *[item for item in profiles if item[0] == "cpu"]]
+        else:
+            profiles = ordered_profiles(profiles, cached, allow_cpu=pascal_base_task)
     else:
         profiles = profiles[:1]
     last_error = None
@@ -1055,10 +1520,12 @@ def render_with_recovery(job, request, mode, seed, index, total, progress, setti
             load_audio_model(device, precision, progress, profile, model_name)
             duration = render_take(job, request, mode, seed, index, total, progress,
                                    track_name, output_name, metadata_name)
-            if (key and (device == "cuda" or pascal_base_task)
-                    and profile in ("native", "lyric-tail", "lyric-full")
-                    and audio_handler.musithera_applied_profile == profile):
-                write_profile(key, (device, precision, profile), allow_cpu=pascal_base_task)
+            if key and (device == "cuda" or pascal_base_task):
+                actual_profile = audio_handler.musithera_applied_profile
+                if profile.startswith("mixed-cpu-fp32") and actual_profile.startswith("mixed-cpu-fp32:"):
+                    write_profile(key, (device, precision, actual_profile), allow_cpu=pascal_base_task)
+                elif profile in ("native", "lyric-tail", "lyric-full") and actual_profile == profile:
+                    write_profile(key, (device, precision, profile), allow_cpu=pascal_base_task)
             return duration, device, precision, audio_handler.musithera_applied_profile
         except Exception as exc:
             message = str(exc)
@@ -1068,6 +1535,12 @@ def render_with_recovery(job, request, mode, seed, index, total, progress, setti
                 "requested lyric precision guard unavailable" in lowered
             )
             retryable = numerical_failure(message) or out_of_memory or unavailable_guard
+            unavailable_mixed = "mixed fp32 decoder placement unavailable" in lowered
+            retryable = retryable or unavailable_mixed
+            if (out_of_memory and decoder_profile_family(profile) == "mixed-cpu-fp32"
+                    and audio_handler is not None and offload_last_mixed_decoder_layer(audio_handler)):
+                progress.set("VRAM pressure: offloaded another FP32 decoder layer to CPU; retrying the same take and seed")
+                continue
             next_position = position + 1
             # CUDA OOM cannot be fixed by another GPU precision profile.
             if out_of_memory and device == "cuda":
