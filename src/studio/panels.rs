@@ -377,7 +377,9 @@ impl Studio {
             );
             ui.add(Slider::new(&mut r.steps, 1..=20).text("Guide steps"));
             if r.stem_generation || matches!(r.mode.as_str(), "lego" | "extract") {
-                ui.add(Slider::new(&mut r.stem_steps, 8..=100).text("Base stem steps"));
+                label(ui, "Stem quality");
+                ui.selectable_value(&mut r.stem_mode, "fast".into(), "Fast");
+                ui.selectable_value(&mut r.stem_mode, "quality".into(), "Quality");
             }
             ui.add(Slider::new(&mut r.shift, 0.5..=5.0).text("Shift"));
         });

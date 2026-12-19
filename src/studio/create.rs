@@ -328,10 +328,8 @@ impl Studio {
         if mode == "lego" {
             self.p.draft.prompt = source_caption.filter(|caption| !caption.trim().is_empty())
                 .unwrap_or_else(|| "Generate a distinct, musically useful instrument performance that complements the source arrangement and follows its timing, groove, harmony and section changes.".into());
-            self.p.draft.stem_steps = self.p.draft.stem_steps.max(32);
         } else if mode == "extract" {
             self.p.draft.prompt = "Extract a clean, isolated instrument performance with minimal bleed from other instruments.".into();
-            self.p.draft.stem_steps = self.p.draft.stem_steps.max(32);
         }
         if mode == "extend" {
             self.p.draft.duration = 30;
@@ -428,7 +426,6 @@ impl Studio {
             self.p.draft.stem_track = Some(self.p.assets[i].recipe.as_ref()
                 .and_then(|r| r.stem_track.clone()).unwrap_or_else(|| "drums".into()));
             self.p.draft.prompt = "Generate a distinct instrument performance that complements the full arrangement, follows its timing and groove, and remains an independent stem.".into();
-            self.p.draft.stem_steps = self.p.draft.stem_steps.max(32);
             self.p.draft.instrumental = self.p.draft.stem_track.as_deref() != Some("vocals")
                 && self.p.draft.stem_track.as_deref() != Some("backing_vocals");
             self.p.draft.lyrics = if self.p.draft.instrumental { "[Instrumental]".into() } else { String::new() };
@@ -438,7 +435,6 @@ impl Studio {
             self.p.draft.prompt = "Extract a clean vocal stem with minimal backing-track bleed.".into();
             self.p.draft.instrumental = false;
             self.p.draft.lyrics.clear();
-            self.p.draft.stem_steps = self.p.draft.stem_steps.max(32);
         }
         if action == "Extend" {
             self.p.draft.duration = 30;
