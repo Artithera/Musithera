@@ -337,6 +337,13 @@ class ConditioningTests(unittest.TestCase):
                     expected,
                 )
 
+    def test_instrumental_lyrics_are_cleared_after_shared_validation(self):
+        request = self.request('lego', 30)
+        self.ns['validate_conditioning'](request)
+        self.assertEqual(request['lyrics'], '[Instrumental]')
+        request['lyrics'] = self.ns['lyrics_for_stem']('drums', request['lyrics'])
+        self.assertEqual(request['lyrics'], '')
+
     def test_non_pascal_stem_recovery_keeps_native_cuda_first(self):
         self.assertEqual(
             self.ns['recovery_profiles'](
