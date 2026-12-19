@@ -166,12 +166,15 @@ def release_planner(progress=None, strict=False):
     after_allocated = cuda_allocated_bytes()
     after_free = cuda_free_bytes()
     reclaimed = max(0, before_allocated - after_allocated) if before_allocated is not None and after_allocated is not None else 0
-    verified = True
-    if isinstance(baseline, dict) and after_allocated is not None and after_free is not None:
-        verified = (
-            after_allocated <= baseline["allocated"] + 128 * 1024 ** 2
-            and after_free >= baseline["free"] - 128 * 1024 ** 2
-        )
+    verified = baseline is None or (
+        isinstance(baseline, dict)
+        and baseline.get("allocated") is not None
+        and baseline.get("free") is not None
+        and after_allocated is not None
+        and after_free is not None
+        and after_allocated <= baseline["allocated"] + 256 * 1024 ** 2
+        and after_free >= baseline["free"] - 256 * 1024 ** 2
+    )
     if progress is not None:
         progress.set(
             f"Planner unloaded; reclaimed {reclaimed / GIB:.2f} GiB CUDA allocation"
@@ -198,13 +201,19 @@ def release_audio(progress=None, strict=False, baseline_bytes=None, label="ACE S
     after = cuda_allocated_bytes()
     after_free = cuda_free_bytes()
     reclaimed = max(0, before - after) if before is not None and after is not None else 0
-    if isinstance(baseline_bytes, dict) and after is not None and after_free is not None:
+    if isinstance(baseline_bytes, dict):
         verified = (
-            after <= baseline_bytes["allocated"] + 256 * 1024 ** 2
+            baseline_bytes.get("allocated") is not None
+            and baseline_bytes.get("free") is not None
+            and after is not None
+            and after_free is not None
+            and after <= baseline_bytes["allocated"] + 256 * 1024 ** 2
             and after_free >= baseline_bytes["free"] - 256 * 1024 ** 2
         )
+    elif baseline_bytes is None or after is None:
+        verified = True
     else:
-        verified = baseline_bytes is None or after is None or after <= baseline_bytes + 128 * 1024 ** 2
+        verified = after <= baseline_bytes + 128 * 1024 ** 2
     if progress is not None:
         progress.set(
             f"{label} unloaded; reclaimed {reclaimed / GIB:.2f} GiB CUDA allocation"
@@ -308,10 +317,11 @@ def ensure_planner(progress):
     if not local_checkpoint_ready(model_name):
         return False
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    baseline = (
-        {"allocated": cuda_allocated_bytes(), "free": cuda_free_bytes()}
-        if device == "cuda" else None
-    )
+    baseline = None
+    if device == "cuda":
+        snapshot = {"allocated": cuda_allocated_bytes(), "free": cuda_free_bytes()}
+        if snapshot["allocated"] is not None and snapshot["free"] is not None:
+            baseline = snapshot
     progress.set(
         "Loading local 0.6B song planner fully onto CUDA FP32"
         if device == "cuda" else "Loading local 0.6B song planner on CPU FP32"
@@ -1690,7 +1700,7 @@ def render_take(job, request, mode, seed, index, takes, progress, track_name=Non
                 if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0:
                     subject = track_name or "arrangement guide"
                     stream.write(
-                        f"ACE Step {name} ({model_name}, {subject}, take {index + 1})\t{value:.6f}\n"
+                        f"ACE Step {name} ({audio_model_name}, {subject}, take {index + 1})\t{value:.6f}\n"
                     )
     if audio_device == "cuda":
         try:

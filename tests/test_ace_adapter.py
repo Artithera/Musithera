@@ -675,7 +675,7 @@ class RenderTakeDurationTests(unittest.TestCase):
         generated = types.SimpleNamespace(
             success=True,
             audios=[audio],
-            extra_outputs={},
+            extra_outputs={'time_costs': {'dit_diffusion_time_cost': 1.25}},
             error=None,
             status_message='',
         )
@@ -715,9 +715,12 @@ class RenderTakeDurationTests(unittest.TestCase):
                 42, 0, 1, progress,
             )
             metadata = json.loads((job / '0.json').read_text(encoding='utf-8'))
+            timings = (job / 'timings.txt').read_text(encoding='utf-8')
 
         self.assertEqual(duration, 2.0)
         self.assertEqual(metadata['duration'], duration)
+        self.assertIn('ACE Step dit_diffusion_time_cost (mock-turbo, arrangement guide, take 1)', timings)
+        self.assertIn('1.250000', timings)
 
 
 
@@ -744,8 +747,8 @@ class RenderRecoveryTests(unittest.TestCase):
         namespace = {
             'profile_key': lambda *_args, **_kwargs: None,
             'read_profiles': lambda: {},
-            'ordered_profiles': lambda available, _cached: available,
-            'recovery_profiles': lambda *_args: profiles,
+            'ordered_profiles': lambda available, _cached, **_kwargs: available,
+            'recovery_profiles': lambda *_args, **_kwargs: profiles,
             'load_audio_model': lambda device, _precision, progress, profile, _model: (
                 loaded_devices.append(device),
                 loaded_profiles.append(profile),
