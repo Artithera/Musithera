@@ -805,7 +805,7 @@ def install_decoder_layer_fp32(model, layer_index):
 
 
 def decoder_layer_index(message):
-    match = re.search(r"diffusion decoder[.]layers[.](\\d+)(?:[.]|\\b)", str(message))
+    match = re.search(r"diffusion decoder[.]layers[.](\d+)(?:[.]|\b)", str(message))
     return int(match.group(1)) if match else None
 
 
