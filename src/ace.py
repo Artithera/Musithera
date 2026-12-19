@@ -366,6 +366,100 @@ def ensure_planner(progress):
     return True
 
 
+def prepare_source_audio_codes(source_audio_path, precision_setting, progress):
+    """Encode a centered 30-second source excerpt into ACE Step semantic audio codes."""
+    source_path = Path(source_audio_path)
+    if not source_path.is_file():
+        raise FileNotFoundError("The source recording is unavailable for musical analysis.")
+    info = soundfile.info(str(source_path))
+    if info.frames <= 0 or info.samplerate <= 0:
+        raise ValueError("The source recording contains no analyzable audio.")
+
+    excerpt_frames = min(info.frames, max(1, int(info.samplerate * 30)))
+    start_frame = max(0, (info.frames - excerpt_frames) // 2)
+    excerpt, sample_rate = soundfile.read(
+        str(source_path), start=start_frame, frames=excerpt_frames,
+        dtype="float32", always_2d=True,
+    )
+    if excerpt.size == 0:
+        raise ValueError("The source recording's analysis excerpt is empty.")
+
+    excerpt_path = source_path.with_name(f"{source_path.stem}-style-analysis.wav")
+    baseline = None
+    try:
+        soundfile.write(str(excerpt_path), excerpt, sample_rate, subtype="PCM_24")
+        release_planner(progress, strict=True)
+        release_audio(progress)
+        cuda = torch.cuda.is_available()
+        capability = torch.cuda.get_device_capability() if cuda else None
+        device, precision = select_precision(precision_setting, cuda, capability)
+        if device == "cuda":
+            snapshot = {"allocated": cuda_allocated_bytes(), "free": cuda_free_bytes()}
+            if snapshot["allocated"] is not None and snapshot["free"] is not None:
+                baseline = snapshot
+
+        progress.set("Loading ACE Step audio model for source music analysis")
+        load_audio_model(device, precision, progress, "native", "acestep-v15-turbo")
+        converter = getattr(audio_handler, "convert_src_audio_to_codes", None)
+        if not callable(converter):
+            raise RuntimeError(
+                "This ACE Step installation does not expose source audio semantic-code encoding."
+            )
+
+        progress.set("Encoding a representative source excerpt for musical analysis")
+        started = time.perf_counter()
+        codes = converter(str(excerpt_path))
+        _append_timing(source_path.parent, "Source audio semantic encoding", time.perf_counter() - started)
+        if not isinstance(codes, str) or not re.search(r"<\|audio_code_\d+\|>", codes):
+            detail = str(codes or "No semantic audio codes returned").strip()
+            raise RuntimeError(f"ACE Step could not encode the source audio: {detail[:240]}")
+        return codes
+    finally:
+        try:
+            release_audio(
+                progress, strict=baseline is not None, baseline_bytes=baseline,
+                label="Source analysis audio model",
+            )
+        finally:
+            try:
+                excerpt_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def understand_source_music(audio_codes, progress, job_dir=None):
+    """Describe source audio with ACE Step's local 0.6B music-understanding path."""
+    if planner is None:
+        raise RuntimeError("The local music planner is not loaded.")
+    progress.set("Analyzing source musical identity with the local 0.6B model")
+    started = time.perf_counter()
+    try:
+        from acestep.inference import understand_music
+        result = understand_music(planner, audio_codes, temperature=0.35)
+        if not getattr(result, "success", False):
+            raise RuntimeError(
+                getattr(result, "error", None)
+                or getattr(result, "status_message", None)
+                or "ACE Step returned no source music analysis"
+            )
+        caption = getattr(result, "caption", "")
+    except ImportError:
+        understand = getattr(planner, "understand_audio_from_codes", None)
+        if not callable(understand):
+            raise RuntimeError("This ACE Step installation does not expose local music understanding.")
+        metadata, status = understand(audio_codes, temperature=0.35)
+        if not isinstance(metadata, dict):
+            raise RuntimeError(str(status or "ACE Step returned invalid source music metadata"))
+        caption = metadata.get("caption", "")
+
+    caption = str(caption or "").strip()
+    if not caption or caption.casefold() in ("n/a", "unknown", "none"):
+        raise RuntimeError("ACE Step did not identify the source recording's musical style.")
+    if job_dir is not None:
+        _append_timing(Path(job_dir), "Source audio music understanding", time.perf_counter() - started)
+    return bounded_text(caption, 384)
+
+
 def target_style(query):
     """Turn a conversational transformation request into a concise target brief."""
     original = " ".join(str(query or "").split()).strip()
@@ -528,16 +622,21 @@ def preserves_concept(text, aliases):
     return bool(re.search(forward, _style_normalize(text)) or re.search(reverse, _style_normalize(text)))
 
 
-def remix_caption_honors_request(candidate, target, instrumental=False):
-    """Accept useful semantic expansion without losing user constraints or changing genre."""
+def remix_caption_honors_request(candidate, target, instrumental=False, source_caption=""):
+    """Accept semantic expansion while retaining requested changes and unmodified source genre."""
     candidate = str(candidate or "").strip()
     target = str(target or "").strip()
+    source_caption = str(source_caption or "").strip()
     if not candidate or len(candidate) > 512 or not target:
         return False
 
     requested_genres = {genre for genre, aliases in REMIX_GENRES.items() if style_mentions(target, aliases)}
+    source_genres = {genre for genre, aliases in REMIX_GENRES.items() if style_mentions(source_caption, aliases)}
     generated_genres = {genre for genre, aliases in REMIX_GENRES.items() if style_mentions(candidate, aliases)}
-    if not requested_genres.issubset(generated_genres) or generated_genres - requested_genres:
+    # An explicit target genre replaces the source genre. Otherwise, the
+    # analyzed source genre is the default identity and must survive formatting.
+    expected_genres = requested_genres or source_genres
+    if not expected_genres.issubset(generated_genres) or generated_genres - expected_genres:
         return False
 
     for aliases in REMIX_CONCEPTS.values():
@@ -560,17 +659,36 @@ def remix_caption_honors_request(candidate, target, instrumental=False):
         return False
     return True
 
-def fallback_remix_caption(target):
-    """Build a grounded, mix-aware caption when local AI formatting is unavailable."""
+def source_style_prompt(target, source_caption):
+    """Combine analyzed source identity with the requested transformation, giving the user priority."""
     target = str(target or "").strip()
+    source_caption = str(source_caption or "").strip()
+    if not source_caption or source_caption.casefold() in ("n/a", "unknown", "none"):
+        return target
+    return (
+        "Source audio analysis: " + bounded_text(source_caption, 384) + ". "
+        "Preserve the source genre, characteristic instrumentation, groove, vocal character, "
+        "mood and production identity wherever compatible. The user's requested changes take "
+        "precedence over the source. Requested transformation: " + target
+    )
+
+
+def fallback_remix_caption(target, source_caption=""):
+    """Build a grounded caption without truncating the user's complete transformation request."""
+    target = str(target or "").strip()
+    source_caption = str(source_caption or "").strip()
     suffix = ("Build a cohesive arrangement with distinct, complementary musical parts "
               "and balanced dynamics, keeping the mix clear and controlled.")
+    if source_caption:
+        prefix = "Source style: " + bounded_text(source_caption, 180) + ". "
+        if len(prefix) + len(target) <= 512:
+            target = prefix + target
     if target and len(target) + 2 + len(suffix) <= 512:
         return target.rstrip(" .") + ". " + suffix
     return target
 
 
-def plan_song(request, user_query, source, progress):
+def plan_song(request, user_query, source, progress, source_audio_path=None, precision_setting="auto"):
     from acestep.inference import create_sample, format_sample
 
     query = (user_query or request["caption"]).strip()
@@ -585,6 +703,19 @@ def plan_song(request, user_query, source, progress):
         request.update(keyscale=key, timesignature="")
         target = target_style(query)
         request["caption"] = target
+    source_audio_codes = ""
+    if mode != "text2music" and source_audio_path is not None:
+        try:
+            if local_checkpoint_ready("acestep-5Hz-lm-0.6B"):
+                source_audio_codes = prepare_source_audio_codes(
+                    source_audio_path, precision_setting, progress
+                )
+        except Exception as exc:
+            print(
+                f"[Musithera source analysis] Could not encode source audio: {exc}",
+                file=sys.stderr, flush=True,
+            )
+            progress.set("Source audio analysis unavailable; continuing with the requested musical direction")
     wants_lyrics = mode != "text2music" and not request["instrumental"] and bool(re.search(
         r"\b(?:add|write|new|change|replace)\s+(?:(?:the|some|new)\s+)?lyrics\b", query, re.I))
     try:
@@ -602,6 +733,20 @@ def plan_song(request, user_query, source, progress):
         progress.set("Planner unavailable; using a structured remix fallback")
         return "request_target"
     try:
+        source_style = ""
+        if source_audio_codes:
+            try:
+                source_style = understand_source_music(
+                    source_audio_codes, progress,
+                    Path(source_audio_path).parent if source_audio_path is not None else None,
+                )
+                progress.set("Source musical identity analyzed")
+            except Exception as exc:
+                print(
+                    f"[Musithera source analysis] Could not understand source music: {exc}",
+                    file=sys.stderr, flush=True,
+                )
+                progress.set("Source music understanding unavailable; formatting from the requested direction")
         if mode == "text2music":
             progress.set("Planning musical description, lyrics, tempo and duration")
             vocal_request = vocal_intent(query)
@@ -637,20 +782,24 @@ def plan_song(request, user_query, source, progress):
         if key:
             metadata["keyscale"] = key
         planner_lyrics = "[Instrumental]" if request["instrumental"] else ""
+        formatting_prompt = source_style_prompt(target, source_style)
         try:
-            result = format_sample(planner, target, planner_lyrics, user_metadata=metadata, temperature=0.45)
+            result = format_sample(
+                planner, formatting_prompt, planner_lyrics,
+                user_metadata=metadata, temperature=0.45,
+            )
         except Exception:
             if wants_lyrics:
                 raise
-            request["caption"] = fallback_remix_caption(target)
+            request["caption"] = fallback_remix_caption(target, source_style)
             progress.set("Planner formatting failed; using a structured remix fallback")
             return "request_target"
         candidate = str(getattr(result, "caption", "") or "").strip()
         accepted = bool(getattr(result, "success", False)) and remix_caption_honors_request(
-            candidate, target, instrumental=request["instrumental"])
+            candidate, target, instrumental=request["instrumental"], source_caption=source_style)
         if not accepted:
             progress.set("AI caption failed musical constraint checks; using the grounded remix fallback")
-        request["caption"] = candidate if accepted else fallback_remix_caption(target)
+        request["caption"] = candidate if accepted else fallback_remix_caption(target, source_style)
         if wants_lyrics:
             lyrics = bounded_text(getattr(result, "lyrics", ""), 4096) if accepted else ""
             if not lyrics or lyrics.lower() == "[instrumental]":
@@ -1852,7 +2001,11 @@ def run_stem_generation(job, request, setting, takes, seed, stem_mode,
     if "global_caption" not in inspect.signature(GenerationParams).parameters:
         raise RuntimeError("This ACE Step installation lacks global_caption support for synchronized Lego stem generation. Update the local ACE Step 1.5 runtime.")
 
-    origin = plan_song(request, user_query, source, progress) if auto_plan else "manual"
+    source_audio_path = job / "source.wav" if mode in ("cover", "repaint") else None
+    origin = plan_song(
+        request, user_query, source, progress,
+        source_audio_path=source_audio_path, precision_setting=setting,
+    ) if auto_plan else "manual"
     validate_conditioning(request)
     if (job / "reference.wav").is_file():
         request["reference_audio"] = str(job / "reference.wav")

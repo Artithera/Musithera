@@ -13,7 +13,7 @@ except ImportError:
     torch = None
 
 SOURCE = Path(__file__).resolve().parents[1] / 'src' / 'ace.py'
-FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning', '_mentions_any', '_negates_any', 'plan_stem_tracks', 'stem_track_caption', 'lego_instruction', '_seed_for_stem', 'recovery_profiles', 'lyrics_for_stem', 'profile_needs_decoder_diagnostics', 'ordered_profiles', 'plan_cuda_layer_prefix', 'stem_generation_settings', 'decoder_profile_family', 'decoder_vram_reserve', 'module_tensors_on_device', 'local_checkpoint_ready'}
+FUNCTIONS = {'bounded_text', 'explicit_bpm', 'vocal_intent', 'explicit_duration', 'explicit_key', 'choose_source_vocals', 'ensure_planner', 'plan_song', 'target_style', '_style_normalize', 'style_mentions', 'style_negates', 'preserves_concept', 'remix_caption_honors_request', 'source_style_prompt', 'fallback_remix_caption', 'valid_bpm', 'validate_conditioning', '_mentions_any', '_negates_any', 'plan_stem_tracks', 'stem_track_caption', 'lego_instruction', '_seed_for_stem', 'recovery_profiles', 'lyrics_for_stem', 'profile_needs_decoder_diagnostics', 'ordered_profiles', 'plan_cuda_layer_prefix', 'stem_generation_settings', 'decoder_profile_family', 'decoder_vram_reserve', 'module_tensors_on_device', 'local_checkpoint_ready'}
 
 
 class ProgressLoggingTests(unittest.TestCase):
@@ -65,6 +65,9 @@ class ConditioningTests(unittest.TestCase):
         self.ns = {'re': re, 'math': math, 'planner': object(), 'GIB': 1024 ** 3, 'memory': lambda: (32 * 1024 ** 3, 16 * 1024 ** 3), 'release_planner': lambda *args, **kwargs: None, 'torch': torch, 'os': __import__('os'), 'Path': Path}
         exec(compile(subset, str(SOURCE), 'exec'), self.ns)
         self.ns['ensure_planner'] = lambda _: True
+        self.ns['prepare_source_audio_codes'] = lambda *_: ""
+        self.ns['understand_source_music'] = lambda *_: ""
+        self.ns['local_checkpoint_ready'] = lambda _name: False
         self.inference = types.ModuleType('acestep.inference')
         self.inference.format_sample = lambda *a, **kw: self.result()
         self.inference.create_sample = lambda *a, **kw: self.result()
@@ -81,10 +84,110 @@ class ConditioningTests(unittest.TestCase):
     def request(self, mode='cover', duration=300):
         return dict(task_type=mode, caption='Remix the entire song with richer bass', lyrics='[Instrumental]', instrumental=True, bpm=None, duration=duration, keyscale='A Minor', timesignature='3', vocal_language='unknown')
 
-    def plan(self, request, query=None, source=None):
-        result = self.ns['plan_song'](request, query or request['caption'], source, self.progress)
+    def plan(self, request, query=None, source=None, source_audio_path=None, precision_setting="auto"):
+        result = self.ns['plan_song'](
+            request, query or request['caption'], source, self.progress,
+            source_audio_path=source_audio_path, precision_setting=precision_setting,
+        )
         self.ns['validate_conditioning'](request)
         return result
+
+    def test_source_audio_is_understood_before_planner_formatting(self):
+        events = []
+        source_style = (
+            "A warm jazz fusion recording with piano, upright bass, brushed drums, "
+            "expressive saxophone and a relaxed swing groove."
+        )
+        seen = []
+
+        self.ns["local_checkpoint_ready"] = lambda _name: True
+        self.ns["prepare_source_audio_codes"] = lambda path, setting, progress: (
+            events.append(("encode", str(path), setting)) or "semantic-audio-codes"
+        )
+        self.ns["ensure_planner"] = lambda progress: events.append("planner") or True
+        self.ns["understand_source_music"] = lambda codes, progress, job_dir: (
+            events.append(("understand", codes)) or source_style
+        )
+
+        def formatter(_, caption, lyrics, **kwargs):
+            events.append("format")
+            seen.append(caption)
+            return self.result(
+                caption=(
+                    "A grandiose jazz fusion reinterpretation with warm piano, upright bass, "
+                    "brushed drums, expressive saxophone and the original melody preserved."
+                )
+            )
+
+        self.inference.format_sample = formatter
+        request = self.request()
+        query = "Remix the entire song with a more grandiose presentation while preserving the melody"
+        self.assertEqual(
+            self.plan(request, query, source_audio_path=Path("source.wav"), precision_setting="cpu"),
+            "formatted",
+        )
+        self.assertEqual(events[0], ("encode", "source.wav", "cpu"))
+        self.assertEqual(events[1], "planner")
+        self.assertEqual(events[2], ("understand", "semantic-audio-codes"))
+        self.assertEqual(events[3], "format")
+        self.assertIn("warm jazz fusion recording", seen[0])
+        self.assertIn("Requested transformation:", seen[0])
+        self.assertIn("jazz fusion", request["caption"].lower())
+        self.assertIn("grandiose", request["caption"].lower())
+
+    def test_explicit_target_genre_replaces_analyzed_source_genre(self):
+        source_style = "A warm, laid-back jazz recording with upright bass and brushed drums."
+        target = "Dark techno with deep bass and punchy drums"
+        candidate = (
+            "A dark, driving techno arrangement with deep sub-bass, punchy drums "
+            "and a tightly controlled mix."
+        )
+        self.assertTrue(self.ns["remix_caption_honors_request"](
+            candidate, target, instrumental=True, source_caption=source_style
+        ))
+        self.assertFalse(self.ns["remix_caption_honors_request"](
+            "A dark jazz arrangement with deep bass and punchy drums.",
+            target, instrumental=True, source_caption=source_style,
+        ))
+
+    def test_source_genre_is_required_when_user_does_not_request_a_genre_change(self):
+        source_style = "A warm jazz fusion recording with expressive piano and saxophone."
+        target = "A more grandiose presentation with stronger dynamics"
+        self.assertTrue(self.ns["remix_caption_honors_request"](
+            "A grandiose jazz fusion arrangement with expressive piano and saxophone.",
+            target, source_caption=source_style,
+        ))
+        self.assertFalse(self.ns["remix_caption_honors_request"](
+            "A grandiose orchestral arrangement with expressive piano and saxophone.",
+            target, source_caption=source_style,
+        ))
+
+    def test_source_aware_fallback_preserves_the_complete_user_request(self):
+        target = "Make the source song more grandiose with fuller drums, bass and guitar"
+        fallback = self.ns["fallback_remix_caption"](
+            target, "A warm jazz fusion recording with piano and saxophone."
+        )
+        self.assertIn("Source style: A warm jazz fusion recording", fallback)
+        self.assertIn(target, fallback)
+        self.assertIn("balanced dynamics", fallback)
+
+        long_target = "Keep every requested musical detail " + "without changing it " * 30
+        self.assertEqual(self.ns["fallback_remix_caption"](long_target, "A warm jazz recording."), long_target)
+
+    def test_source_analysis_failure_keeps_request_usable(self):
+        messages = []
+        progress = types.SimpleNamespace(set=messages.append)
+        self.ns["local_checkpoint_ready"] = lambda _name: True
+        self.ns["prepare_source_audio_codes"] = lambda *_: (_ for _ in ()).throw(RuntimeError("encoder unavailable"))
+        self.ns["ensure_planner"] = lambda _: True
+        request = self.request()
+        result = self.ns["plan_song"](
+            request, "Remix the song with dark techno and deep bass", None, progress,
+            source_audio_path=Path("source.wav"), precision_setting="auto",
+        )
+        self.assertIn(result, ("formatted", "request_target"))
+        self.assertIn("dark techno", request["caption"].lower())
+        self.assertTrue(any("Source audio analysis unavailable" in message for message in messages))
 
     def test_cover_accepts_semantic_expansion_and_preserves_metadata(self):
         r = self.request()
